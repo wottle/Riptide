@@ -304,7 +304,7 @@ static void reset_unit(fujibus_t *fb)
   FB_FREE(fb->acc);
   fb->data = fb->post = fb->acc = NULL;
   fb->data_len = fb->pos = fb->post_len = fb->acc_len = fb->acc_cap = 0;
-  fb->acc_bad = 0;
+  fb->acc_bad = fb->post_bad = 0;
   fb->is_open = fb->failed = fb->waiting = 0;
   fb->status = 0;
   fb->chan = 0;
@@ -877,6 +877,16 @@ static int begin_http(fujibus_t *fb, const char *method, int kind)
   if (fb->media_busy) /* the host's one HTTP slot is about to be reused: the image will not arrive */
     media_abort(fb, FUJI_MERR_INTERRUPTED);
 
+  if (fb->post_bad) /* the body to send was too long to keep */
+  {
+    flog(fb, "POST/PUT body was too long: not sent, answering status 207");
+    fb->data = NULL;
+    fb->data_len = fb->pos = 0;
+    fb->status = FUJI_ST_NOCONN;
+    fb->failed = 1;
+    return 0;
+  }
+
   if (!parse_url(url, host, sizeof host, &path))
   {
     flog(fb, "only HTTP and HTTPS are handled; answering status 207");
@@ -1258,14 +1268,24 @@ static void handle(fujibus_t *fb, const uint8_t *pkt, size_t n)
     case 0x57: /* WRITE */
       if (fb->is_open && (fb->chan == 4 || (fb->chan == 0 && fb->pending_txn && strcmp(fb->method, "PUT") == 0)))
       {
-        uint8_t *np = plen > FUJI_N_MAX - fb->post_len
-                          ? NULL /* too much for the card's pool: not kept */
+        /* too much for the card's pool, or no memory: a body with a hole must not be sent, so drop it all
+         * (the WRITE is still ACKed) and let the request answer 207 without being sent */
+        uint8_t *np = (fb->post_bad || plen > FUJI_N_MAX - fb->post_len)
+                          ? NULL
                           : (uint8_t *)FB_REALLOC(fb->post, fb->post ? fb->post_len + 1 : 0, fb->post_len + plen + 1);
         if (np)
         {
           memcpy(np + fb->post_len, payload, plen);
           fb->post = np;
           fb->post_len += plen;
+        }
+        else if (!fb->post_bad)
+        {
+          FB_FREE(fb->post);
+          fb->post = NULL;
+          fb->post_len = 0;
+          fb->post_bad = 1;
+          flog(fb, "WRITE: body longer than %u bytes: the request will answer 207 unsent", (unsigned)FUJI_N_MAX);
         }
       }
       send_reply(fb, dev, ACK, NULL, 0);

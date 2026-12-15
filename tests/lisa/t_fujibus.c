@@ -122,6 +122,28 @@ int main(void){
     send_pkt(&fb,0x71,0x53,0,0,0,0,0); n=drain(&fb,f); m=decode(f,n,pk); assert(pk[6]==12&&pk[7]==0&&pk[9]==1);
     send_pkt(&fb,0x71,0x43,0,0,0,0,0); drain(&fb,f);
   }
+  /* a POST body over FUJI_N_MAX (two WRITEs): not kept, not sent, the request answers 207 */
+  {
+    static char chunk[1024]; static const uint8_t pm13[2]={13,0}, mz[2]={0,0}, m4b[2]={0,4}; int sn;
+    memset(chunk,'p',sizeof chunk);
+    send_pkt(&fb,0x71,0x4F,2,pm13,2,"N1:HTTP://10.0.0.5/post\0",24); drain(&fb,f);
+    send_pkt(&fb,0x71,0x4D,2,m4b,2,0,0); drain(&fb,f);
+    for(unsigned k=0;k<FUJI_N_MAX/1000;k++){ send_pkt(&fb,0x71,0x57,0,0,0,chunk,1000); n=drain(&fb,f); m=decode(f,n,pk); assert(pk[1]==6); }
+    send_pkt(&fb,0x71,0x57,0,0,0,chunk,1000); n=drain(&fb,f); m=decode(f,n,pk); assert(pk[1]==6); /* over the cap: dropped, ACKed */
+    send_pkt(&fb,0x71,0x57,0,0,0,chunk,10); drain(&fb,f); /* a small one after: must not make a body with a hole */
+    send_pkt(&fb,0x71,0x4D,2,mz,2,0,0); drain(&fb,f);
+    sn=started; send_pkt(&fb,0x71,0x53,0,0,0,0,0); n=drain(&fb,f); m=decode(f,n,pk);
+    assert(started==sn && m==10 && pk[9]==207);
+    send_pkt(&fb,0x71,0x43,0,0,0,0,0); drain(&fb,f);
+    /* the next POST is clean */
+    send_pkt(&fb,0x71,0x4F,2,pm13,2,"N1:HTTP://10.0.0.5/post\0",24); drain(&fb,f);
+    send_pkt(&fb,0x71,0x4D,2,m4b,2,0,0); drain(&fb,f);
+    send_pkt(&fb,0x71,0x57,0,0,0,chunk,10); drain(&fb,f);
+    send_pkt(&fb,0x71,0x4D,2,mz,2,0,0); drain(&fb,f);
+    sn=started; send_pkt(&fb,0x71,0x53,0,0,0,0,0); assert(started==sn+1&&!strcmp(lastmethod,"POST"));
+    fujibus_http_done(&fb,1,0,0); drain(&fb,f);
+    send_pkt(&fb,0x71,0x43,0,0,0,0,0); drain(&fb,f);
+  }
   /* the clock from the host's now(): 2023-11-14 22:13:20 UTC, and a leap day, and the epoch */
   {
     fujibus_t ft; uint8_t z=0; static const struct{uint32_t t;uint8_t c[6];const char*iso;}T[]={
