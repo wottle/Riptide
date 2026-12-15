@@ -227,7 +227,8 @@ def main():
     args = ap.parse_args()
     k = Kernel(args)
     try:
-        k.pump(4, lambda: False)               # the card's DHCP
+        # no wait for the card's DHCP (15 December 2026): the first OPEN comes before the card has a name server,
+        # as Lisa Store's does when the card starts with its first byte, and waits for one (fuji_http.c, FH_NET)
         # ---- N: with a room of 3 bytes a turn ----
         k.room = 3
         url = b'N1:http://peer.lisa.test:8080/hello\0'

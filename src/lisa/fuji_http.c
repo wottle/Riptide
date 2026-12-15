@@ -35,7 +35,7 @@ extern const uint32_t fuji_build_time;
 #define FH_HEAD_MAX   4096
 #define FH_RX         2048
 
-enum { FH_IDLE, FH_FAIL, FH_RESOLVE, FH_CONNECT, FH_IO };
+enum { FH_IDLE, FH_FAIL, FH_NET, FH_RESOLVE, FH_CONNECT, FH_IO };
 enum { BODY_LENGTH, BODY_CHUNKED, BODY_CLOSE };
 enum { CH_SIZE, CH_EXT, CH_DATA, CH_DATA_END, CH_TRAILER };
 
@@ -284,7 +284,19 @@ static void connect_next(struct fuji_http *h)
 	fail_later(h);
 }
 
-/* the lookup, or the literal's own address */
+/* a name server is known (from DHCP, or configured) */
+static int have_servers(void)
+{
+	int n;
+	rt_lock();
+	n = rt_dns_get_servers6(NULL, NULL, NULL, 0);
+	rt_unlock();
+	return n > 0;
+}
+
+/* the lookup, or the literal's own address. A name asked for before the network has a name server (the card
+   starts with the Lisa's first byte on Serial B, and a program asks at once, before DHCP has answered) waits for
+   one, FH_LOOK_MS at most, in FH_NET */
 static void resolve(struct fuji_http *h)
 {
 	struct fuji_http_x *x = h->x;
@@ -300,6 +312,11 @@ static void resolve(struct fuji_http *h)
 	if (rt_inet6_pton(x->host, &a6) == 0) {
 		add_v6(x, &a6);
 		connect_next(h);
+		return;
+	}
+	if (h->state != FH_NET && !have_servers()) {
+		h->state = FH_NET;
+		x->mark = rt_now_ms();
 		return;
 	}
 	x->look = rt_dns_lookup_start(&ctx, x->host, RT_AF_UNSPEC, 0, FH_LOOK_MS, &err);
@@ -851,6 +868,12 @@ void fuji_http_poll(struct fuji_http *h)
 	switch (h->state) {
 	case FH_FAIL:
 		finish(h, x->status);
+		return;
+	case FH_NET:
+		if (have_servers())
+			resolve(h);
+		else if (rt_now_ms() - x->mark >= FH_LOOK_MS)
+			finish(h, FUJI_ST_NOCONN);
 		return;
 	case FH_RESOLVE:
 		resolved(h);
