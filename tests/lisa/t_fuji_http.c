@@ -238,7 +238,11 @@ static void run_tests(void)
 	r = fetch("GET", "https://peer.lisa.test:8443/missing", NULL, 0);
 	check(r == FUJI_ST_NOTFOUND && got_len == 0, "GET https://peer/missing (404): NOTFOUND, no body");
 	r = fetch("GET", "https://peer.lisa.test:8443/close", NULL, 0);
-	check(r == FUJI_ST_OK && body_is(closed, sizeof closed), "a body to the connection's close: 12,000 bytes");
+	check(r == FUJI_ST_OK && body_is(closed, sizeof closed), "https, a body to the close with close_notify: 12,000 bytes, OK");
+	r = fetch("GET", "https://peer.lisa.test:8443/close-abrupt", NULL, 0);
+	check(r == FUJI_ST_NOCONN, "https, a body to the close without close_notify (could be cut short): NOCONN");
+	r = fetch("GET", "http://peer.lisa.test:8080/close-abrupt", NULL, 0);
+	check(r == FUJI_ST_OK && body_is(closed, sizeof closed), "plain http, a body to the close: 12,000 bytes, OK");
 	r = fetch("GET", "https://peer.lisa.test:8443/redirect-http", NULL, 0);
 	check(r == FUJI_ST_NOCONN && got_len == 0, "a redirect to http://: NOCONN (https only)");
 	r = fetch("GET", "https://peer.lisa.test:8443/loop", NULL, 0);

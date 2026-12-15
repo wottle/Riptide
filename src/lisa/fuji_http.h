@@ -10,7 +10,8 @@
  * does what it can and returns, and is called every card turn.
  *
  *   - one request at a time; HTTP/1.1 with Connection: close;
- *   - the body as Content-Length says, chunked, or to the connection's close;
+ *   - the body as Content-Length says, chunked, or to the connection's close (over TLS only a
+ *     close_notify ends it: a bare close is a body cut short, NOCONN);
  *   - up to 5 redirects (301, 302, 303, 307, 308), to https only;
  *   - no local or private address, as the responder's rules have it (fujibus_addr_is_local, for each
  *     address a name resolves to, and fujibus_host_is_local for each redirect's host), unless the

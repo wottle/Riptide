@@ -601,11 +601,12 @@ static int feed(struct fuji_http *h, const u8 *p, u32 n)
 	return 0;
 }
 
-/* the connection's end: the body's end, if it runs to the close */
-static void at_eof(struct fuji_http *h)
+/* the connection's end: the body's end, if it runs to the close. Over TLS only a close_notify ends such a
+   body (clean): a bare TCP close may be somebody on the path cutting it short. */
+static void at_eof(struct fuji_http *h, int clean)
 {
 	struct fuji_http_x *x = h->x;
-	finish(h, x->in_body && x->mode == BODY_CLOSE ? FUJI_ST_OK : FUJI_ST_NOCONN);
+	finish(h, x->in_body && x->mode == BODY_CLOSE && clean ? FUJI_ST_OK : FUJI_ST_NOCONN);
 }
 
 /* a 3xx with a Location: https only, the new host checked, at most FH_REDIRECTS of them */
@@ -695,7 +696,7 @@ static void io_plain(struct fuji_http *h)
 		if (r == 0)
 			return;
 		if (r == -1) {
-			at_eof(h);
+			at_eof(h, 1);                       /* plain http: the close is the end */
 			return;
 		}
 		if (r < 0) {
@@ -721,7 +722,7 @@ static void io_tls(struct fuji_http *h)
 		if (st & BR_SSL_CLOSED) {
 			int err = br_ssl_engine_last_error(e);
 			if (err == BR_ERR_OK) {             /* the server's close_notify */
-				at_eof(h);
+				at_eof(h, 1);
 				return;
 			}
 			rt_log(RT_LOG_INFO, "fuji_http: TLS error %d", err);
@@ -769,8 +770,8 @@ static void io_tls(struct fuji_http *h)
 		if (st & BR_SSL_RECVREC) {
 			b = br_ssl_engine_recvrec_buf(e, &len);
 			r = net_recv(x, b, (u32)len);
-			if (r == -1) {                      /* closed without TLS's close_notify */
-				at_eof(h);
+			if (r == -1) {                      /* closed without TLS's close_notify: truncated */
+				at_eof(h, 0);
 				return;
 			}
 			if (r < 0) {

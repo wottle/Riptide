@@ -15,6 +15,7 @@
 #   paths              /hello            "hello\n", with Content-Length
 #                      /big              100,000 bytes, chunked (sizes that vary, an extension, a trailer)
 #                      /close            12,000 bytes to the connection's close, without a length
+#                      /close-abrupt     the same, but over TLS the connection closes without close_notify
 #                      /echo             (POST) the body back
 #                      /missing          404, with a body the client must not hand on
 #                      /redirect         302 to https://peer.lisa.test:8443/hello
@@ -58,7 +59,7 @@ def answer(c, method, path, body):
             at += n
             k += 1
         c.sendall(b'0\r\nX-Trailer: yes\r\n\r\n')
-    elif path == '/close':
+    elif path in ('/close', '/close-abrupt'):
         c.sendall(b'HTTP/1.0 200 OK\r\nContent-Type: text/plain\r\n\r\n' + CLOSE_BODY)
     elif path == '/echo':
         send_head(c, 200, 'OK', [('Content-Length', str(len(body))), ('Connection', 'close')])
@@ -110,7 +111,7 @@ def conn(c, path, tls, port):
         testpeer.log(path, 'req %d %s %s host=%s close=%d len=%d' % (
             port, method, target, hdr.get('host', ''), hdr.get('connection', '').lower() == 'close', len(body)))
         answer(c, method, target, body)
-        if tls:
+        if tls and target != '/close-abrupt':          # /close-abrupt: TCP closed with no close_notify
             try:
                 c.unwrap()
             except (ssl.SSLError, OSError):
