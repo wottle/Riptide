@@ -26,7 +26,7 @@ PYTHON   ?= python3
 .DEFAULT_GOAL := host
 CORE_SRC := $(wildcard src/core/*.c)
 CARD_SRC := src/lisa/card_rt.c src/lisa/card_os.c src/lisa/card_con.c src/lisa/card_cmd.c src/lisa/ltcp.c src/lisa/ltcp_prov.c src/lisa/fujibus.c \
-            src/lisa/fuji_http.c
+            src/lisa/fuji_http.c src/lisa/fuji_card.c
 HDRS     := $(wildcard include/rt/*.h src/core/*.h src/lisa/*.h)
 
 # ---- BearSSL, for fuji_http.c (15 December 2026) ----
@@ -106,6 +106,7 @@ check: $(BUILD)/riptide-lisacard
 	sh tests/lisa/run.sh
 	sh tests/lisa/ltcp_run.sh
 	sh tests/lisa/fuji_http_run.sh
+	sh tests/lisa/fuji_run.sh
 
 # ---- the ARM image ----
 ARM_PREFIXES := aarch64-linux-gnu- aarch64_be-none-linux-gnu- aarch64-elf- aarch64-none-elf- aarch64-unknown-linux-gnu-
@@ -167,7 +168,7 @@ M68KLDQUIET := $(shell $(M68KLD) --help 2> /dev/null | grep -q -e --no-warn-rwx-
 M68KINC := $(shell $(M68KCC) -print-file-name=include 2> /dev/null)
 L68_HEAP  ?= 96
 L68_STACK ?= 12288
-L68_DEFS  := -DRT_NO_DIAG -DRT_LIBC_CALLS -DCARD_MS_CLOCK -DCARD_HEAP_BYTES='($(L68_HEAP)u * 1024u)' -DLP_CLIENTS=4 -DLP_SOCKS=8 -DLP_QUERIES=4 \
+L68_DEFS  := -DCARD_NO_FUJI -DRT_NO_DIAG -DRT_LIBC_CALLS -DCARD_MS_CLOCK -DCARD_HEAP_BYTES='($(L68_HEAP)u * 1024u)' -DLP_CLIENTS=4 -DLP_SOCKS=8 -DLP_QUERIES=4 \
              -DID_BUCKETS=256 -DDNS_CACHE_MAX=8 -DDNS_NEG_MAX=8 -DFO_CACHE_SIZE=4
 # The m68k-linux GCC is built for the 68020 and up, which read words and longs at any address, and
 # -mstrict-align does not change that: it copies a few bytes with word moves (RT_LIBC_CALLS keeps

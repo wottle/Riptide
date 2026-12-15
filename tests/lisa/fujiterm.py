@@ -1,0 +1,299 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-2.0-only
+#
+# fujiterm.py - the FujiNet on Serial B (src/lisa/fuji_card.c) tested through the block alone, for
+# tests/lisa/fuji_run.sh (15 December 2026). It plays the host's kernel: a version-3 block whose extension
+# carries LisaTCP's exchange (unused here) and struct lisacard_serial (lisacard.h), as ltcpterm.py plays a
+# LisaTCP library. It writes FujiBus frames into to_card (512 bytes a turn at most), reads the replies
+# from to_lisa (to_lisa_room a turn at most), and answers the card's M: operations the way the kernel
+# will: acknowledge each op the turn after it appears, keep a drive, collect the image.
+#
+#   fujiterm.py CARD --tap IF --mac M --log FILE --peer-log FILE --time UNIX
+import argparse
+import os
+import struct
+import sys
+import time
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import cardterm  # noqa: E402
+
+LTCP_MAGIC, EXT_MAGIC, SERIAL_MAGIC = 0x4C544350, 0x4C544358, 0x4C535242
+EXCH = 64 + 4096
+SB, MEDIA = 512, 2048
+SHEAD = '>IHHHHHHHHhHII'            # magic flags to_card_len room to_lisa_len seq ack op len result spare total time
+BEGIN, DATA, END, EJECT, STATUS = 1, 2, 3, 4, 5
+E_SIZE, E_FORMAT, E_INSERT, E_BUSY, E_NODISK = 1, 2, 3, 4, 5
+MERR_INSERT = 5
+DEV_N, DEV_M = 0x71, 0x6D
+
+
+class Kernel(cardterm.Card):
+    def __init__(self, args):
+        super().__init__(args)
+        self.flags = 1
+        self.room = SB
+        self.time = args.time
+        self.tx = b''                # what the Lisa sends, not yet in a block
+        self.rx = b''                # what the card sent back
+        self.max_turn = 0            # most bytes the card gave in one turn
+        self.max_room_seen = 0
+        self.card = dict(seq=0, op=0, len=0, total=0, media=bytes(MEDIA))      # the card's fields, kept as they were
+        self.ack, self.seen, self.sent_ack = 0, 0, 0
+        self.result = {END: 0, BEGIN: 0, DATA: 0}
+        self.disk = 0
+        self.ops = []                # (op, total, data) as they came
+        self.violations = []
+        self.sentinel = False
+        self.res = 0
+        self.last_serial = b''
+        self.untouched = True
+
+    def extend(self, block):
+        block = block[:4] + struct.pack('>H', 3) + block[6:]
+        take, self.tx = self.tx[:SB], self.tx[SB:]
+        c = self.card
+        if self.sentinel:
+            to_card = b'\xAA' * SB
+            head = struct.pack(SHEAD, SERIAL_MAGIC, self.flags, len(take), self.room, 0x5555, c['seq'], self.ack,
+                               0x5555, 0x5555, 0, 0, 0, self.time)
+            serial = head + (take or b'\xAA' * SB).ljust(SB, b'\xAA') + b'\xBB' * SB + b'\xCC' * MEDIA
+            self.sent_ser = serial
+        else:
+            head = struct.pack(SHEAD, SERIAL_MAGIC, self.flags, len(take), self.room, 0, c['seq'], self.ack,
+                               c['op'], c['len'], self.res, 0, c['total'], self.time)
+            serial = head + take.ljust(SB, b'\0') + bytes(SB) + c['media']
+        self.sent_ack = self.ack
+        ext = struct.pack('>IHHI', EXT_MAGIC, 0, 0, 0) + bytes(EXCH) + serial
+        return block + ext.ljust(cardterm.ALL - cardterm.BYTES, b'\0')
+
+    def taken(self, ext):
+        s = ext[12 + EXCH:12 + EXCH + 3104]
+        self.last_serial = s
+        if self.sentinel:
+            self.untouched = self.untouched and s == self.sent_ser
+            return
+        f = struct.unpack(SHEAD, s[:32])
+        room_len = f[4]
+        n = min(room_len, SB)
+        self.rx += s[32 + SB:32 + SB + n]
+        self.max_turn = max(self.max_turn, room_len)
+        c = self.card
+        seq = f[5]
+        if seq != self.seen:
+            if self.sent_ack != self.seen:
+                self.violations.append('op %d came while op %d was not acknowledged' % (seq, self.seen))
+            op, ln, total = f[7], f[8], f[11]
+            data = s[32 + 2 * SB:32 + 2 * SB + ln]
+            c.update(seq=seq, op=op, len=ln, total=total, media=s[32 + 2 * SB:])
+            self.ops.append((op, total, data))
+            self.seen = seq
+            self.ack = seq
+            self.answer(op)
+        else:
+            c.update(seq=seq, op=f[7], len=f[8], total=f[11], media=s[32 + 2 * SB:])
+
+    def answer(self, op):
+        if op == STATUS:
+            self.res = 1 if self.disk else 0
+        elif op == EJECT:
+            self.res = 0 if self.disk else E_NODISK
+            self.disk = 0
+        elif op == END:
+            self.res = self.result[END] if self.card['total'] == 1 else 0
+            if self.card['total'] == 1 and self.res == 0:
+                self.disk = 1
+        else:
+            self.res = self.result.get(op, 0)
+
+    def pump(self, secs, until):
+        end = time.time() + secs
+        while time.time() < end:
+            if not self.turn():
+                raise RuntimeError('the card has gone')
+            if until():
+                return True
+            self.idle()
+        return until()
+
+
+def frame(dev, cmd, desc=0, params=b'', payload=b''):
+    n = 6 + len(params) + len(payload)
+    p = bytearray([dev, cmd, n & 255, n >> 8, 0, desc]) + params + payload
+    c = 0
+    for b in p:
+        c += b
+        c = (c >> 8) + (c & 0xFF)
+    p[4] = c & 0xFF
+    out = bytearray([0xC0])
+    for b in p:
+        out += {0xC0: b'\xDB\xDC', 0xDB: b'\xDB\xDD'}.get(b, bytes([b]))
+    out.append(0xC0)
+    return bytes(out)
+
+
+def unframe(buf):
+    """first complete frame in buf: (packet, rest) or (None, buf)"""
+    i = buf.find(b'\xC0')
+    if i < 0:
+        return None, b''
+    j = buf.find(b'\xC0', i + 1)
+    if j < 0:
+        return None, buf[i:]
+    if j == i + 1:
+        return unframe(buf[j:])
+    pk, esc = bytearray(), False
+    for b in buf[i + 1:j]:
+        if esc:
+            pk.append(0xC0 if b == 0xDC else 0xDB)
+            esc = False
+        elif b == 0xDB:
+            esc = True
+        else:
+            pk.append(b)
+    return bytes(pk), buf[j:]
+
+
+failures = 0
+
+
+def check(cond, what):
+    global failures
+    print(('ok    ' if cond else 'FAILED') + ' ' + what)
+    sys.stdout.flush()
+    if not cond:
+        failures += 1
+
+
+def xfer(k, dev, cmd, desc=0, params=b'', payload=b'', secs=20):
+    """send a frame, return the reply packet (None if none in time)"""
+    k.rx = b''
+    k.tx += frame(dev, cmd, desc, params, payload)
+    got = []
+
+    def have():
+        pk, rest = unframe(k.rx)
+        if pk is not None:
+            got.append(pk)
+            k.rx = rest
+        return bool(got)
+    k.pump(secs, have)
+    return got[0] if got else None
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument('card')
+    ap.add_argument('--tap')
+    ap.add_argument('--tap-addr')
+    ap.add_argument('--mac')
+    ap.add_argument('--cols', type=int, default=80)
+    ap.add_argument('--rows', type=int, default=24)
+    ap.add_argument('--log')
+    ap.add_argument('--verbose', action='store_true')
+    ap.add_argument('--peer-log')
+    ap.add_argument('--time', type=int, default=int(time.time()) + 60)
+    args = ap.parse_args()
+    k = Kernel(args)
+    try:
+        k.pump(4, lambda: False)               # the card's DHCP
+        # ---- N: with a room of 3 bytes a turn ----
+        k.room = 3
+        url = b'N1:http://peer.lisa.test:8080/hello\0'
+        pk = xfer(k, DEV_N, 0x4F, 2, bytes([4, 0]), url)
+        check(pk is not None and pk[1] == 6, 'N: OPEN of http://peer/hello is ACKed')
+        pk = xfer(k, DEV_N, 0x53)
+        check(pk is not None and pk[1] == 6 and pk[6] == 6 and pk[7] == 0 and pk[9] == 1, 'N: STATUS: 6 bytes, status OK')
+        pk = xfer(k, DEV_N, 0x52, 2, bytes([6, 0]))
+        check(pk is not None and pk[1] == 6 and pk[6:] == b'hello\n', 'N: READ returns "hello\\n" through to_lisa')
+        check(k.max_turn <= 3 and k.max_turn > 0, 'never more than to_lisa_room (3) bytes a turn (most %d)' % k.max_turn)
+        xfer(k, DEV_N, 0x43)
+        k.room = SB
+        # ---- M: a mount ----
+        mount = b'dc42\0\0https://peer.lisa.test:8443/disk.dc42\0'
+        k.ops = []
+        pk = xfer(k, DEV_M, 0x4D, 0, b'', mount)
+        check(pk is not None and pk[1] == 6 and pk[6] == 0, 'M: MOUNT started')
+        states = []
+
+        def mounted():
+            pk = xfer(k, DEV_M, 0x53, secs=5)
+            if pk is not None and pk[1] == 6:
+                states.append(pk)
+                return pk[6] in (2, 3)
+            return False
+        k.pump(120, mounted)
+        ok = states and states[-1][6] == 2
+        check(ok, 'M: STATUS says mounted (disk in drive: %s)' % (states[-1][8] if states else '?'))
+        ops = [o[0] for o in k.ops if o[0] != STATUS]     # STATUS ops come with the Lisa's polls
+        data = [o for o in k.ops if o[0] == DATA]
+        check(ops[:1] == [BEGIN] and ops[-1:] == [END] and set(ops[1:-1]) == {DATA},
+              'ops: BEGIN, DATA..., END (%d ops besides STATUS)' % len(ops))
+        b = [o for o in k.ops if o[0] == BEGIN]
+        check(b and b[0][1] == 819284 and b[0][2].split(b'\0')[0] == b'disk.dc42', 'BEGIN: 819284 bytes, name disk.dc42')
+        check(data and all(0 < len(o[2]) <= 2048 for o in data) and sum(len(o[2]) for o in data) == 819284,
+              'DATA: %d chunks of at most 2048 totalling 819284' % len(data))
+        e = [o for o in k.ops if o[0] == END]
+        check(len(e) == 1 and e[0][1] == 1, 'END(1)')
+        check(not k.violations, 'each op only after the previous one was acknowledged' + ''.join(k.violations[:1]))
+        img = b''.join(o[2] for o in data)
+        check(len(img) == 819284 and img[:1] == bytes([8]) and img[84 + 1000] == ((1000 * 7 + (1000 >> 9)) & 255), 'the image arrived in order')
+        # ---- eject, then a mount the host refuses at END ----
+        pk = xfer(k, DEV_M, 0x45)
+        check(pk is not None and pk[1] == 6 and pk[6] == 0, 'M: EJECT: ejected')
+        k.ops = []
+        k.result[END] = E_INSERT
+        pk = xfer(k, DEV_M, 0x4D, 0, b'', mount)
+        check(pk is not None and pk[6] == 0, 'M: second MOUNT started')
+        states = []
+        k.pump(120, mounted)
+        check(states and states[-1][6] == 3 and states[-1][7] == MERR_INSERT,
+              'END refused (insert): STATUS reports the error (%s)' % (list(states[-1][6:9]) if states else '?'))
+        # ---- the host refuses BEGIN: no END (nothing was begun); refuses a chunk: END(0) and the request stops ----
+        k.result[END] = 0
+        k.result[BEGIN] = E_FORMAT
+        k.ops = []
+        xfer(k, DEV_M, 0x4D, 0, b'', mount)
+        states = []
+        k.pump(60, mounted)
+        o = [x[0] for x in k.ops if x[0] != STATUS]
+        check(states and states[-1][6] == 3 and o == [BEGIN], 'BEGIN refused: STATUS error, no DATA, no END (%s)' % o)
+        k.result[BEGIN] = 0
+        k.result[DATA] = E_SIZE
+        k.ops = []
+        xfer(k, DEV_M, 0x4D, 0, b'', mount)
+        states = []
+        k.pump(60, mounted)
+        o = [(x[0], x[1]) for x in k.ops if x[0] != STATUS]
+        check(states and states[-1][6] == 3 and [x[0] for x in o] == [BEGIN, DATA, END] and o[-1][1] == 0,
+              'a chunk refused: BEGIN, DATA, END(0), the request is cancelled (%s)' % o)
+        k.result[DATA] = 0
+        k.pump(1, lambda: False)
+        n = len(k.ops)
+        k.pump(2, lambda: False)
+        check(len([x for x in k.ops if x[0] == DATA]) == 1, 'no DATA after the cancel')
+        pk = xfer(k, DEV_N, 0x4F, 2, bytes([4, 0]), url)
+        check(pk is not None and pk[1] == 6, 'N: OPEN works after the cancel')
+        xfer(k, DEV_N, 0x43)
+        # ---- host_flags 0: nothing read, nothing written ----
+        k.rx = b''
+        k.flags = 0
+        k.sentinel = True
+        k.tx = frame(DEV_N, 0x4F, 2, bytes([4, 0]), b'N1:http://peer.lisa.test:8080/hello?off\0')
+        k.pump(1.5, lambda: False)
+        check(k.untouched, 'host_flags 0: the block comes back as it was sent')
+        k.sentinel = False
+        k.tx = b''
+        k.flags = 1
+        k.pump(1.5, lambda: False)
+        check(k.rx == b'', 'host_flags 0: the frame was not read (no reply later)')
+    finally:
+        k.close()
+    if args.peer_log:
+        log = open(args.peer_log).read()
+        check('?off' not in log, 'host_flags 0: the peer saw no request for it')
+    return 1 if failures else 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())

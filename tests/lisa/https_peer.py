@@ -40,6 +40,15 @@ BIG = bytes((i * 31 + (i >> 8)) & 255 for i in range(100000))
 CLOSE_BODY = b'closed body\n' * 1000
 
 
+def make_dc42():
+    """/disk.dc42: a Disk Copy 4.2 image of 800 KiB (819,284 bytes with its 84-byte header)"""
+    h = bytes([8]) + b'Test disk'.ljust(63, b'\0') + (819200).to_bytes(4, 'big') + bytes(4) + bytes(8) + b'\x02\x22\x01\x00'
+    return h + bytes((i * 7 + (i >> 9)) & 255 for i in range(819200))
+
+
+DC42 = make_dc42()
+
+
 def send_head(c, code, reason, headers):
     c.sendall(('HTTP/1.1 %d %s\r\n' % (code, reason) + ''.join('%s: %s\r\n' % h for h in headers) + '\r\n').encode())
 
@@ -59,6 +68,12 @@ def answer(c, method, path, body):
             at += n
             k += 1
         c.sendall(b'0\r\nX-Trailer: yes\r\n\r\n')
+    elif path == '/disk.dc42':
+        send_head(c, 200, 'OK', [('Content-Length', str(len(DC42))), ('Connection', 'close')])
+        try:
+            c.sendall(DC42)
+        except OSError:
+            pass
     elif path in ('/close', '/close-abrupt'):
         c.sendall(b'HTTP/1.0 200 OK\r\nContent-Type: text/plain\r\n\r\n' + CLOSE_BODY)
     elif path == '/echo':

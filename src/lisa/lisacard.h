@@ -139,13 +139,56 @@ _Static_assert(sizeof(struct lisacard_files) == LISACARD_EXT_BYTES, "struct lisa
 #define LISACARD_LTCP_MAGIC   0x4C544358u  /* 'LTCX' */
 #define LISACARD_LTCP_EXCH    (64u + 4096u)  /* LisaTCP's header and its largest data area */
 
+/* A FujiNet on the Lisa's Serial B, in software (15 December 2026): the host moves Serial B's bytes and the
+   M: device's diskette images through this block, the card runs the FujiBus responder and the HTTPS client.
+   Big-endian, as the rest of the block. */
+#define LISACARD_SERIAL_MAGIC 0x4C535242u  /* 'LSRB' */
+#define LISACARD_SB_DATA      512u         /* Serial B bytes each way a turn */
+#define LISACARD_MEDIA_DATA   2048u        /* an M: image chunk a turn */
+/* host_flags */
+#define LISACARD_SB_H_ON      1u           /* the host wants a FujiNet on Serial B */
+/* media_op (card), one per media_seq */
+#define LISACARD_MEDIA_BEGIN  1u           /* media_total, media[] the name (NUL-ended) */
+#define LISACARD_MEDIA_DATA_OP 2u          /* media_len bytes in media[] */
+#define LISACARD_MEDIA_END    3u           /* media_total 1 = good: check and insert; 0 = discard */
+#define LISACARD_MEDIA_EJECT  4u
+#define LISACARD_MEDIA_STATUS 5u           /* ask whether a diskette is in the drive */
+/* media_result (host), once it has dealt with an op */
+#define LISACARD_MEDIA_OK       0
+#define LISACARD_MEDIA_E_SIZE   1          /* the image does not fit */
+#define LISACARD_MEDIA_E_FORMAT 2          /* not an image it can use */
+#define LISACARD_MEDIA_E_INSERT 3          /* a diskette is in the drive, or it could not insert it */
+#define LISACARD_MEDIA_E_BUSY   4
+#define LISACARD_MEDIA_E_NODISK 5          /* EJECT: there is no diskette to eject */
+struct lisacard_serial {
+    uint32_t magic;            /* host: LISACARD_SERIAL_MAGIC */
+    uint16_t host_flags;       /* host: LISACARD_SB_H_* */
+    uint16_t to_card_len;      /* host: bytes the Lisa sent, in to_card[] */
+    uint16_t to_lisa_room;     /* host: how many bytes it can take this turn (<= LISACARD_SB_DATA) */
+    uint16_t to_lisa_len;      /* card: bytes for the Lisa, in to_lisa[] */
+    uint16_t media_seq;        /* card: one more for each new media_op */
+    uint16_t media_ack;        /* host: media_seq once dealt with */
+    uint16_t media_op;         /* card: LISACARD_MEDIA_* */
+    uint16_t media_len;        /* card: bytes in media[] */
+    int16_t  media_result;     /* host: 0 done; else LISACARD_MEDIA_E_*; STATUS: 1 disk in, 0 none */
+    uint16_t spare;            /* 0 */
+    uint32_t media_total;      /* card: see media_op */
+    uint32_t host_time;        /* host: Unix seconds (UTC) now, or 0 */
+    uint8_t  to_card[LISACARD_SB_DATA];
+    uint8_t  to_lisa[LISACARD_SB_DATA];
+    uint8_t  media[LISACARD_MEDIA_DATA];
+};
+#define LISACARD_SERIAL_BYTES 3104u
+_Static_assert(sizeof(struct lisacard_serial) == LISACARD_SERIAL_BYTES, "struct lisacard_serial is 3104 bytes");
+
 struct lisacard_ltcp {
     uint32_t magic;             /* tool: LISACARD_LTCP_MAGIC */
     uint16_t req_seq;           /* tool: one more for each new request */
     uint16_t ans_seq;           /* card: req_seq once it is answered */
     uint32_t spare;             /* 0 */
     uint8_t  exch[LISACARD_LTCP_EXCH];
-    uint8_t  pad[LISACARD_EXT_BYTES - 12u - LISACARD_LTCP_EXCH];
+    struct lisacard_serial serial;   /* offset 4172 of the extension */
+    uint8_t  pad[LISACARD_EXT_BYTES - 12u - LISACARD_LTCP_EXCH - LISACARD_SERIAL_BYTES];
 };
 _Static_assert(sizeof(struct lisacard_ltcp) == LISACARD_EXT_BYTES, "struct lisacard_ltcp fills the extension");
 

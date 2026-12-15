@@ -27,6 +27,9 @@
  */
 #include "card.h"
 #include "ltcp.h"
+#ifndef CARD_NO_FUJI
+#include "fuji_card.h"
+#endif
 #include "rt/rt_ip6.h"
 
 #ifndef LP_CLIENTS                     /* 15 December 2026: smaller for the Lisa's own 68000 (lisa68.c) */
@@ -1238,6 +1241,14 @@ int ltcp_main(void)
 		}
 		ltcp_poll();
 		card_hurry = ltcp_busy();
+#ifndef CARD_NO_FUJI
+		t = card_ltcp();                    /* the block may have moved in a turn the FujiNet took */
+		if (!t)
+			break;
+		fuji_card_turn(&t->serial);
+		if (fuji_card_busy())
+			card_hurry = 1;
+#endif
 		card_turn();
 	}
 	ltcp_reset();
