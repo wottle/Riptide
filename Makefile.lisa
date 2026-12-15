@@ -20,7 +20,7 @@
 BUILD    := build/lisa
 PYTHON   ?= python3
 CORE_SRC := $(wildcard src/core/*.c)
-CARD_SRC := src/lisa/card_rt.c src/lisa/card_os.c src/lisa/card_con.c src/lisa/card_cmd.c src/lisa/ltcp.c src/lisa/ltcp_prov.c
+CARD_SRC := src/lisa/card_rt.c src/lisa/card_os.c src/lisa/card_con.c src/lisa/card_cmd.c src/lisa/ltcp.c src/lisa/ltcp_prov.c src/lisa/fujibus.c
 HDRS     := $(wildcard include/rt/*.h src/core/*.h src/lisa/*.h)
 
 # ---- Lagoon's file service (LAGOON=DIR), 15 December 2026 ----
@@ -57,6 +57,12 @@ $(BUILD)/riptide-lisacard: $(HOST_OBJ) $(HOST_LOBJ)
 check: $(BUILD)/riptide-lisacard
 	$(HOSTCC) -std=gnu99 -Wall -Wextra -Iinclude -Iinclude/rt -Isrc/lisa -o $(BUILD)/t_slip tests/lisa/t_slip.c src/lisa/slip.c
 	$(BUILD)/t_slip
+	$(HOSTCC) -std=gnu99 -Wall -Wextra -fsanitize=address,undefined -g -Isrc/lisa -o $(BUILD)/t_fujibus tests/lisa/t_fujibus.c src/lisa/fujibus.c
+	$(BUILD)/t_fujibus
+	$(HOSTCC) -std=gnu99 -Wall -Wextra -fsanitize=address,undefined -g -DFB_NO_INET -Isrc/lisa -o $(BUILD)/t_fujibus_ni tests/lisa/t_fujibus.c src/lisa/fujibus.c
+	$(BUILD)/t_fujibus_ni
+	$(HOSTCC) -std=gnu99 -Wall -Wextra -fsanitize=address,undefined -g -Isrc/lisa -o $(BUILD)/t_fujibus_media tests/lisa/t_fujibus_media.c src/lisa/fujibus.c
+	$(BUILD)/t_fujibus_media
 	sh tests/lisa/run.sh
 	sh tests/lisa/ltcp_run.sh
 
