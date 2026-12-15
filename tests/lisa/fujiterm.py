@@ -21,7 +21,7 @@ import cardterm  # noqa: E402
 LTCP_MAGIC, EXT_MAGIC, SERIAL_MAGIC = 0x4C544350, 0x4C544358, 0x4C535242
 EXCH = 64 + 4096
 SB, MEDIA = 512, 2048
-SHEAD = '>IHHHHHHHHhHII'            # magic flags to_card_len room to_lisa_len seq ack op len result spare total time
+SHEAD = '>IHHHHHHHHhHII'            # magic flags to_card_len room to_lisa_len seq ack op len result to_card_taken total time
 BEGIN, DATA, END, EJECT, STATUS = 1, 2, 3, 4, 5
 E_SIZE, E_FORMAT, E_INSERT, E_BUSY, E_NODISK = 1, 2, 3, 4, 5
 MERR_INSERT = 5
@@ -48,10 +48,15 @@ class Kernel(cardterm.Card):
         self.res = 0
         self.last_serial = b''
         self.untouched = True
+        self.req_seq, self.ans_seq, self.exch = 0, 0, bytes(EXCH)
+        self.ack_delay, self.hold = 0, 0
+        self.cut = 0                 # turns taken by the exchange
+        self.taken_log = []
 
     def extend(self, block):
         block = block[:4] + struct.pack('>H', 3) + block[6:]
-        take, self.tx = self.tx[:SB], self.tx[SB:]
+        take = self.tx[:SB]               # the card says in to_card_taken how many it took
+        self.offered = len(take)
         c = self.card
         if self.sentinel:
             to_card = b'\xAA' * SB
@@ -64,16 +69,22 @@ class Kernel(cardterm.Card):
                                c['op'], c['len'], self.res, 0, c['total'], self.time)
             serial = head + take.ljust(SB, b'\0') + bytes(SB) + c['media']
         self.sent_ack = self.ack
-        ext = struct.pack('>IHHI', EXT_MAGIC, 0, 0, 0) + bytes(EXCH) + serial
+        ext = struct.pack('>IHHI', EXT_MAGIC, self.req_seq, self.ans_seq, 0) + self.exch.ljust(EXCH, b'\0') + serial
         return block + ext.ljust(cardterm.ALL - cardterm.BYTES, b'\0')
 
     def taken(self, ext):
+        _, _, ans, _ = struct.unpack('>IHHI', ext[:12])
+        if ans != self.ans_seq:
+            self.ans_seq = ans
+            self.exch = ext[12:12 + EXCH]
         s = ext[12 + EXCH:12 + EXCH + 3104]
         self.last_serial = s
         if self.sentinel:
             self.untouched = self.untouched and s == self.sent_ser
             return
         f = struct.unpack(SHEAD, s[:32])
+        self.tx = self.tx[f[10]:]
+        self.taken_log.append((f[10], self.offered))
         room_len = f[4]
         n = min(room_len, SB)
         self.rx += s[32 + SB:32 + SB + n]
@@ -88,10 +99,16 @@ class Kernel(cardterm.Card):
             c.update(seq=seq, op=op, len=ln, total=total, media=s[32 + 2 * SB:])
             self.ops.append((op, total, data))
             self.seen = seq
-            self.ack = seq
             self.answer(op)
+            self.hold = self.ack_delay
+            if not self.hold:
+                self.ack = seq
         else:
             c.update(seq=seq, op=f[7], len=f[8], total=f[11], media=s[32 + 2 * SB:])
+            if self.hold:
+                self.hold -= 1
+                if not self.hold:
+                    self.ack = self.seen
 
     def answer(self, op):
         if op == STATUS:
@@ -115,6 +132,20 @@ class Kernel(cardterm.Card):
                 return True
             self.idle()
         return until()
+
+
+def ltcp_hello(k, secs=10):
+    """a LisaTCP HELLO through the extension: (result, turns it took to answer)"""
+    name = b'fujiterm'
+    head = struct.pack('>IHHIHhHH6I', 0x4C544350, 1, 1, 0, 1, 0, 0, len(name), 1, 0x1234, 4096, 0, 0, 0)
+    k.exch = head + bytes(20) + name
+    k.req_seq = (k.req_seq + 1) & 0xFFFF
+    t0 = k.turns
+    k.pump(secs, lambda: k.ans_seq == k.req_seq)
+    if k.ans_seq != k.req_seq:
+        return None, k.turns - t0
+    f = struct.unpack('>IHHIHhHH', k.exch[:20])
+    return (f[5] if f[0] == 0x4C544350 and f[2] == 1 else -1), k.turns - t0
 
 
 def frame(dev, cmd, desc=0, params=b'', payload=b''):
@@ -209,11 +240,35 @@ def main():
         check(k.max_turn <= 3 and k.max_turn > 0, 'never more than to_lisa_room (3) bytes a turn (most %d)' % k.max_turn)
         xfer(k, DEV_N, 0x43)
         k.room = SB
+        # ---- more bytes than the card can hold while it waits for an ack: none lost ----
+        k.ack_delay = 20
+        k.rx = b''
+        k.taken_log = []
+        junk = b'\x55' * 8000                    # outside a frame: the responder takes it and says nothing
+        k.tx = frame(DEV_M, 0x53) + junk + frame(DEV_M, 0x53)
+        replies = []
+
+        def two():
+            while True:
+                pk, rest = unframe(k.rx)
+                if pk is None:
+                    k.rx = rest
+                    break
+                replies.append(pk)
+                k.rx = rest
+            return len(replies) >= 2
+        k.pump(30, two)
+        check(len(replies) == 2 and all(r[1] == 6 for r in replies), 'overfilled during a wait: both frames arrive (%d replies)' % len(replies))
+        check(any(t < o for t, o in k.taken_log) and not k.tx, 'the card took less than offered in some turns; the host resent the rest')
+        k.ack_delay = 0
         # ---- M: a mount ----
         mount = b'dc42\0\0https://peer.lisa.test:8443/disk.dc42\0'
         k.ops = []
         pk = xfer(k, DEV_M, 0x4D, 0, b'', mount)
         check(pk is not None and pk[1] == 6 and pk[6] == 0, 'M: MOUNT started')
+        k.pump(60, lambda: sum(1 for o in k.ops if o[0] == DATA) >= 3)
+        res, turns = ltcp_hello(k)
+        check(res == 0 and turns <= 8, 'a LisaTCP exchange during the download is answered in %d turns (result %s)' % (turns, res))
         states = []
 
         def mounted():
@@ -274,6 +329,25 @@ def main():
         check(len([x for x in k.ops if x[0] == DATA]) == 1, 'no DATA after the cancel')
         pk = xfer(k, DEV_N, 0x4F, 2, bytes([4, 0]), url)
         check(pk is not None and pk[1] == 6, 'N: OPEN works after the cancel')
+        xfer(k, DEV_N, 0x43)
+        # ---- the host switches the FujiNet off in the middle of a mount ----
+        k.result.update({END: 0, BEGIN: 0, DATA: 0})
+        k.ops = []
+        xfer(k, DEV_M, 0x4D, 0, b'', mount)
+        k.pump(60, lambda: sum(1 for o in k.ops if o[0] == DATA) >= 3)
+        n_ops = len(k.ops)
+        k.flags = 0
+        k.sentinel = True
+        k.pump(2, lambda: False)
+        check(k.untouched, 'switched off mid-mount: the card writes nothing more to the serial area')
+        k.sentinel = False
+        k.untouched = True
+        k.flags = 1
+        k.rx = b''
+        k.pump(3, lambda: False)
+        check(len(k.ops) == n_ops, 'switched off mid-mount: the download was cancelled (no more ops after switching on again)')
+        pk = xfer(k, DEV_N, 0x4F, 2, bytes([4, 0]), url)
+        check(pk is not None and pk[1] == 6, 'N: OPEN works after the switch-off')
         xfer(k, DEV_N, 0x43)
         # ---- host_flags 0: nothing read, nothing written ----
         k.rx = b''

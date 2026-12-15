@@ -141,7 +141,13 @@ _Static_assert(sizeof(struct lisacard_files) == LISACARD_EXT_BYTES, "struct lisa
 
 /* A FujiNet on the Lisa's Serial B, in software (15 December 2026): the host moves Serial B's bytes and the
    M: device's diskette images through this block, the card runs the FujiBus responder and the HTTPS client.
-   Big-endian, as the rest of the block. */
+   Big-endian, as the rest of the block.
+   The host keeps the card-owned fields (to_lisa_len, to_card_taken, media_seq, media_op, media_len, media_total,
+   to_lisa[], media[]) as the card left them from one turn to the next: the card reads media_seq back. Each op waits
+   for media_ack; if the host never acknowledges one, the card gives up on it after 10 s and sends nothing new until
+   it is acknowledged: a BEGIN that arrives while an image is open means "discard the old one". While the card
+   waits for an ack its turns carry no bytes for the Lisa (to_lisa_len 0) and take only as many of the host's bytes
+   as it has room for (to_card_taken); the host must also keep giving it turns that answer LisaTCP's exchanges. */
 #define LISACARD_SERIAL_MAGIC 0x4C535242u  /* 'LSRB' */
 #define LISACARD_SB_DATA      512u         /* Serial B bytes each way a turn */
 #define LISACARD_MEDIA_DATA   2048u        /* an M: image chunk a turn */
@@ -171,7 +177,7 @@ struct lisacard_serial {
     uint16_t media_op;         /* card: LISACARD_MEDIA_* */
     uint16_t media_len;        /* card: bytes in media[] */
     int16_t  media_result;     /* host: 0 done; else LISACARD_MEDIA_E_*; STATUS: 1 disk in, 0 none */
-    uint16_t spare;            /* 0 */
+    uint16_t to_card_taken;    /* card: how many of the to_card_len bytes it took this turn (the host sends the rest again) */
     uint32_t media_total;      /* card: see media_op */
     uint32_t host_time;        /* host: Unix seconds (UTC) now, or 0 */
     uint8_t  to_card[LISACARD_SB_DATA];

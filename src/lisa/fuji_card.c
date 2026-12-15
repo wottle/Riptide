@@ -9,6 +9,16 @@
  * media_end(ctx, 0) (a cancel) cancels the HTTP request and, if the host was told BEGIN, sends END with
  * failure (media_total 0). If no BEGIN went out (the header was refused, the request failed first) no op
  * is sent; after END(1) was answered the responder never cancels, so the host never sees a second END.
+ *
+ * If the host never acknowledges an op (10 s), the op fails and the mount with it; the card sends nothing new
+ * until the host acknowledges that op. The host must then treat a new BEGIN while one is open as "discard the
+ * old image". The host must keep the card-owned fields (media_seq, media_op, media_len, media_total, media[],
+ * to_lisa_len, to_card_taken) as the card left them between turns: the card reads media_seq back.
+ *
+ * Waiting inside a media op, each turn also answers LisaTCP's pending exchange and runs its poll, as ltcp_main does
+ * (the kernel gives an exchange only a few turns); neither touches the responder or the HTTP client. If the host
+ * switches the FujiNet off (or the block goes) during a wait, the session is dead: nothing more is written to the
+ * serial block, the request is cancelled and the responder dropped before fuji_card_turn returns.
  * SPDX-License-Identifier: GPL-2.0-only
  */
 #include <string.h>
@@ -31,36 +41,57 @@ static unsigned stash_head, stash_len;
 static int began;                      /* the host was told BEGIN and not yet END */
 static int disk_in;                    /* the last STATUS answer */
 static int stuck;                      /* an op was sent and never acknowledged */
+static int dead;                       /* the host switched the FujiNet off (or the block went) mid-wait */
 
 static struct lisacard_serial *cur(void)
 {
 	struct lisacard_ltcp *t = card_ltcp();
-	return t ? &t->serial : NULL;
+	if (!t || rt_ntohl(t->serial.magic) != LISACARD_SERIAL_MAGIC || !(rt_ntohs(t->serial.host_flags) & LISACARD_SB_H_ON))
+		return NULL;
+	return &t->serial;
 }
 
-/* take this turn's bytes from the Lisa into the stash */
+/* take as much of this turn's bytes from the Lisa as the stash holds; to_card_taken tells the host how many (it
+   sends the rest again) */
 static void take_in(struct lisacard_serial *s)
 {
 	unsigned n = rt_ntohs(s->to_card_len), i;
 	if (n > LISACARD_SB_DATA)
 		n = LISACARD_SB_DATA;
-	for (i = 0; i < n && stash_len < STASH_MAX; i++)
+	if (n > STASH_MAX - stash_len)
+		n = STASH_MAX - stash_len;
+	for (i = 0; i < n; i++)
 		stash[(stash_head + stash_len++) % STASH_MAX] = s->to_card[i];
+	s->to_card_taken = rt_htons((u16)n);
 }
 
-/* Between this turn's end and the next: nothing for the Lisa, the host's bytes kept. 0: the block is gone. */
+/* Between this turn's end and the next: nothing for the Lisa, the host's bytes kept, LisaTCP served.
+   0: the host has switched the FujiNet off or the block is gone (the session is dead). */
 static int next_turn(void)
 {
 	struct lisacard_serial *s = cur();
+	struct lisacard_ltcp *t;
+	if (dead)
+		return 0;
 	if (s)
 		s->to_lisa_len = 0;
+	t = card_ltcp();
+	if (t && rt_ntohs(t->req_seq) != rt_ntohs(t->ans_seq)) {
+		ltcp_answer(t->exch, sizeof t->exch);
+		t->ans_seq = t->req_seq;
+	}
+	ltcp_poll();
 	card_hurry = 1;
 	card_turn();
-	if (card_ending)
+	if (card_ending) {
+		dead = 1;
 		return 0;
+	}
 	s = cur();
-	if (!s || rt_ntohl(s->magic) != LISACARD_SERIAL_MAGIC || !(rt_ntohs(s->host_flags) & LISACARD_SB_H_ON))
+	if (!s) {
+		dead = 1;
 		return 0;
+	}
 	take_in(s);
 	if (rt_ntohl(s->host_time))
 		host_time = rt_ntohl(s->host_time);
@@ -73,7 +104,7 @@ static int media_op(unsigned op, uint32_t total, const void *data, unsigned len,
 	struct lisacard_serial *s = cur();
 	uint16_t seq;
 	uint64_t end;
-	if (!s)
+	if (!s || dead)
 		return -1;
 	if (stuck) {
 		if (rt_ntohs(s->media_ack) != rt_ntohs(s->media_seq))
@@ -203,6 +234,7 @@ static void drop(void)
 	fuji_http_cancel(&http);
 	fujibus_free(&fb);
 	active = 0;
+	dead = 0;
 	stash_head = stash_len = 0;
 	began = 0;
 	stuck = 0;
@@ -211,6 +243,8 @@ static void drop(void)
 void fuji_card_turn(struct lisacard_serial *s)
 {
 	unsigned room, n;
+	if (dead)                                   /* the host switched it off during a wait: dropped before anything else */
+		drop();
 	if (rt_ntohl(s->magic) != LISACARD_SERIAL_MAGIC || !(rt_ntohs(s->host_flags) & LISACARD_SB_H_ON)) {
 		drop();
 		return;
@@ -229,20 +263,25 @@ void fuji_card_turn(struct lisacard_serial *s)
 	}
 	take_in(s);
 	s->to_lisa_len = 0;
-	while (stash_len && active) {               /* a media op may take turns and add to the stash */
+	while (stash_len && !dead) {               /* a media op may take turns and add to the stash */
 		uint8_t b = stash[stash_head];
 		stash_head = (stash_head + 1) % STASH_MAX;
 		stash_len--;
 		fujibus_rx_byte(&fb, b);
 	}
-	if (!active)
+	if (dead) {                                 /* switched off (or the block gone) in a wait: write nothing more */
+		drop();
 		return;
+	}
 	fuji_http_poll(&http);
 	if (host_time)
 		fuji_http_set_time(host_time);
 	s = cur();
-	if (!s)
+	if (!s || dead) {
+		if (dead)
+			drop();
 		return;
+	}
 	room = rt_ntohs(s->to_lisa_room);
 	if (room > LISACARD_SB_DATA)
 		room = LISACARD_SB_DATA;
@@ -257,5 +296,5 @@ void fuji_card_turn(struct lisacard_serial *s)
 
 int fuji_card_busy(void)
 {
-	return active && (fuji_http_busy(&http) || fb.tx_count || stash_len);
+	return active && !dead && (fuji_http_busy(&http) || fb.tx_count || stash_len);
 }
