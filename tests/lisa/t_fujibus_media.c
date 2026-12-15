@@ -1,9 +1,8 @@
 /*
- * fujibus_media_test.c - tests for the M: (media) device in fujibus.c.
- * Build and run (no emulator needed):
- *   cc -Wall -Wextra -fsanitize=address,undefined -g -I src/lisa/io_board \
- *      src/lisa/io_board/tests/fujibus_media_test.c src/lisa/io_board/fujibus.c -o /tmp/fujibus_media_test \
- *      && /tmp/fujibus_media_test [real.dc42]
+ * t_fujibus_media.c - tests for the M: (media) device in fujibus.c.
+ * Build and run (no emulator needed): make -f Makefile.lisa check, which does
+ *   cc -std=gnu99 -Wall -Wextra -fsanitize=address,undefined -g -Isrc/lisa -o build/lisa/t_fujibus_media tests/lisa/t_fujibus_media.c src/lisa/fujibus.c
+ * and takes an optional real .dc42 as its argument.
  *
  * SPDX-License-Identifier: GPL-2.0-only
  * Contributed by its author, Mike Wottle, from the LisaEm fuji-media fork.
@@ -144,7 +143,8 @@ int main(int argc, char **argv)
   assert(result(xfer(&fb, 'E', 0, 0)) == 2);
   /* download fails */
   fujibus_http_done(&fb, FUJI_ST_NOTFOUND, (const uint8_t *)"nope", 4);
-  state(&fb, 3, 1, 0); assert(begins == 1 && ends == 1 && end_ok == 1); /* the 404 body was not given to the host */
+  state(&fb, 3, 1, 0); /* the 404 body was not given to the host; the host is told (cancel) all the same */
+  assert(begins == 1 && ends == 2 && end_ok == 0);
   begins = ends = 0;
   /* an error after some data: the host is told to discard */
   assert(result(mount(&fb, "dc42", "", U)) == 0);
@@ -246,6 +246,29 @@ int main(int argc, char **argv)
   { uint8_t f[100]; drain(&fb, f); }
   assert(ends == 1 && end_ok == 0);
   state(&fb, 3, 6, 0);
+  /* a mount that aborts on a bad header: the host is told to cancel (media_end 0), and what the
+   * cancelled transfer might still deliver does not reach the next N: answer */
+  reset_world();
+  assert(result(mount(&fb, "dc42", "", U)) == 0);
+  { uint8_t junk[200]; memset(junk, 'x', sizeof junk);
+    fujibus_http_body(&fb, junk, 84);
+    assert(ends == 1 && end_ok == 0 && begins == 0);
+    fujibus_http_body(&fb, junk, 100); fujibus_http_done(&fb, FUJI_ST_OK, NULL, 0); /* late, from a transfer the host should have stopped */
+    assert(ends == 1 && datas == 0); }
+  state(&fb, 3, 3, 0);
+  { uint8_t p[1100]; int k, n = 25; memcpy(p + 8, "N1:HTTPS://example.com/x", 25);
+    k = 8 + n; p[0] = 0x71; p[1] = 0x4F; p[5] = 2; p[6] = 4; p[7] = 0; p[2] = k & 255; p[3] = k >> 8; p[4] = 0; p[4] = fujibus_checksum(p, k);
+    started = 0; fujibus_rx_byte(&fb, 0xC0); for (i = 0; i < k; i++) fujibus_rx_byte(&fb, p[i]); fujibus_rx_byte(&fb, 0xC0);
+    assert(started == 1); }
+  { uint8_t f[100]; drain(&fb, f); }
+  fujibus_http_body(&fb, (const uint8_t *)"hello", 5); fujibus_http_done(&fb, FUJI_ST_OK, NULL, 0);
+  { static uint8_t f[200]; int nn = drain(&fb, f); assert(nn > 0); }
+  { static uint8_t f[200]; uint8_t p[8] = {0x71, 0x53, 0, 0, 0, 0, 0, 0}; int nn, k = 6;
+    p[2] = k; p[3] = 0; p[4] = 0; p[5] = 0; p[4] = fujibus_checksum(p, k);
+    fujibus_rx_byte(&fb, 0xC0); for (i = 0; i < k; i++) fujibus_rx_byte(&fb, p[i]); fujibus_rx_byte(&fb, 0xC0);
+    nn = drain(&fb, f); nn = decode(f, nn, pk); assert(nn == 10 && pk[6] == 5 && pk[7] == 0 && pk[9] == 1); } /* 5 bytes waiting: only its own */
+  { uint8_t p[6] = {0x71, 0x43, 6, 0, 0, 0}; uint8_t f[100]; int k = 6; p[4] = fujibus_checksum(p, k);
+    fujibus_rx_byte(&fb, 0xC0); for (i = 0; i < k; i++) fujibus_rx_byte(&fb, p[i]); fujibus_rx_byte(&fb, 0xC0); drain(&fb, f); } /* CLOSE */
   /* a refusal by the host at the start, and a data failure */
   result(xfer(&fb, 'E', 0, 0)); reset_world();
   assert(result(mount(&fb, "dc42", "", U)) == 0); begin_rc = 1;

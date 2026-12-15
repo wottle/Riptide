@@ -304,6 +304,7 @@ static void reset_unit(fujibus_t *fb)
   FB_FREE(fb->acc);
   fb->data = fb->post = fb->acc = NULL;
   fb->data_len = fb->pos = fb->post_len = fb->acc_len = fb->acc_cap = 0;
+  fb->acc_bad = 0;
   fb->is_open = fb->failed = fb->waiting = 0;
   fb->status = 0;
   fb->chan = 0;
@@ -689,7 +690,7 @@ static void media_fail(fujibus_t *fb, int err)
 /* End the download with a failure: the host discards whatever it has (if any body bytes came). */
 static void media_abort(fujibus_t *fb, int err)
 {
-  if (fb->media_busy && (fb->media_began || fb->media_got))
+  if (fb->media_busy) /* always: the host also cancels the transfer, whatever came of it so far */
     fb->host->media_end(fb->ctx, 0);
   media_fail(fb, err); /* also ends our claim on the HTTP slot: later pieces are ignored */
 }
@@ -911,6 +912,7 @@ static int begin_http(fujibus_t *fb, const char *method, int kind)
   FB_FREE(fb->acc);
   fb->acc = NULL;
   fb->acc_len = fb->acc_cap = 0;
+  fb->acc_bad = 0;
   fb->waiting = 1;
   fb->deferred_kind = kind;
   if (!fb->host || !fb->host->http_start ||
@@ -953,15 +955,34 @@ void fujibus_http_body(fujibus_t *fb, const uint8_t *p, size_t n)
   }
   if (!fb->waiting)
     return;
+  if (fb->acc_bad)
+    return;
+  if (n > FUJI_N_MAX - fb->acc_len) /* too long for the card's pool: done() answers "no connection" */
+  {
+    flog(fb, "N: answer longer than %u bytes: dropped", (unsigned)FUJI_N_MAX);
+    FB_FREE(fb->acc);
+    fb->acc = NULL;
+    fb->acc_len = fb->acc_cap = 0;
+    fb->acc_bad = 1;
+    return;
+  }
   if (fb->acc_len + n > fb->acc_cap) /* an N: answer is kept whole, as the Lisa reads it in pieces later */
   {
     size_t cap = fb->acc_cap ? fb->acc_cap : 4096;
     uint8_t *np;
     while (cap < fb->acc_len + n)
       cap *= 2;
+    if (cap > FUJI_N_MAX)
+      cap = FUJI_N_MAX;
     np = (uint8_t *)FB_REALLOC(fb->acc, fb->acc_cap, cap);
-    if (!np)
-      return; /* out of memory: the answer is cut short, and done() says so */
+    if (!np) /* out of memory: a hole would corrupt the answer, so drop it all */
+    {
+      FB_FREE(fb->acc);
+      fb->acc = NULL;
+      fb->acc_len = fb->acc_cap = 0;
+      fb->acc_bad = 1;
+      return;
+    }
     fb->acc = np;
     fb->acc_cap = cap;
   }
@@ -1001,6 +1022,11 @@ void fujibus_http_done(fujibus_t *fb, int status, const uint8_t *data, size_t le
     }
     else
       status = FUJI_ST_NOCONN;
+  }
+  else if (fb->acc_bad)
+  {
+    fb->acc_bad = 0;
+    status = FUJI_ST_NOCONN;
   }
   else if (fb->acc)
   {
@@ -1232,7 +1258,9 @@ static void handle(fujibus_t *fb, const uint8_t *pkt, size_t n)
     case 0x57: /* WRITE */
       if (fb->is_open && (fb->chan == 4 || (fb->chan == 0 && fb->pending_txn && strcmp(fb->method, "PUT") == 0)))
       {
-        uint8_t *np = (uint8_t *)FB_REALLOC(fb->post, fb->post ? fb->post_len + 1 : 0, fb->post_len + plen + 1);
+        uint8_t *np = plen > FUJI_N_MAX - fb->post_len
+                          ? NULL /* too much for the card's pool: not kept */
+                          : (uint8_t *)FB_REALLOC(fb->post, fb->post ? fb->post_len + 1 : 0, fb->post_len + plen + 1);
         if (np)
         {
           memcpy(np + fb->post_len, payload, plen);

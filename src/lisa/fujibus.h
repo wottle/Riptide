@@ -63,9 +63,14 @@ typedef struct
   /* The download is over.  ok 1: every byte arrived, the size matched and the SHA-256 (if one was
    * given) too: return 0 if the image was inserted, else a FUJI_MERR_* code (FUJI_MERR_INSERT for
    * "a diskette is in the drive"), which STATUS then reports.  ok 0: the host discards what it got
-   * (return value ignored).  Called once for a mount that received any body bytes; media_begin
-   * came before it unless the header was refused (not DC42, too big), so a host must accept an
-   * end with nothing open. */
+   * (return value ignored).  Called exactly once per accepted MOUNT, as the last word on it: media_begin
+   * came before it unless the header was refused (not DC42, too big), HTTP failed or the request
+   * was displaced by an N: one, so a host must accept an end with nothing open.
+   *
+   * CANCEL: media_end(ctx, 0) also means "stop the transfer": the host must cancel the in-flight HTTP
+   * request synchronously, so that no fujibus_http_body / fujibus_http_done call arrives for it
+   * afterwards (there is no request id: late pieces would land in the next request's answer).
+   * It is called before the responder starts a displacing N: request's http_start. */
   int (*media_end)(void *ctx, int ok);
   int (*media_eject)(void *ctx);          /* 0 = ejected */
   /* Optional: seconds since 1970-01-01 UTC for the clock device (0x45).  NULL on a hosted build
@@ -87,6 +92,7 @@ typedef struct
  * SHA-256, and streamed to the host's media_begin / media_data / media_end. */
 #define FUJIBUS_DEV_MEDIA 0x6D
 #define FUJI_MEDIA_MAX (1024 * 1024)
+#define FUJI_N_MAX (128 * 1024) /* longest N: answer (or POST body) kept: the card's pool is shared with its TCP stack */
 
 #define FUJI_MOUNT_STARTED 0
 #define FUJI_MOUNT_DISK_PRESENT 1
@@ -133,6 +139,7 @@ struct fujibus
   size_t data_len, pos;
   uint8_t *acc; /* an N: answer's body as it arrives (fujibus_http_body) */
   size_t acc_len, acc_cap;
+  int acc_bad; /* the answer outgrew FUJI_N_MAX or memory: http_done reports 207 */
   int status;
   char method[8];
   int chan; /* 0 body, 4 post data */

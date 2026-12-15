@@ -1,8 +1,7 @@
 /*
- * fujibus_test.c - standalone tests for the FujiBus responder (fujibus.c).
- * Build and run (no emulator needed):
- *   cc -Wall -Wextra -fsanitize=address,undefined -g -I src/lisa/io_board \
- *      src/lisa/io_board/tests/fujibus_test.c src/lisa/io_board/fujibus.c -o /tmp/fujibus_test && /tmp/fujibus_test
+ * t_fujibus.c - standalone tests for the FujiBus responder (fujibus.c).
+ * Build and run (no emulator needed): make -f Makefile.lisa check, which does
+ *   cc -std=gnu99 -Wall -Wextra -fsanitize=address,undefined -g -Isrc/lisa -o build/lisa/t_fujibus tests/lisa/t_fujibus.c src/lisa/fujibus.c
  *
  * SPDX-License-Identifier: GPL-2.0-only
  * Contributed by its author, Mike Wottle, from the LisaEm fuji-media fork.
@@ -101,6 +100,28 @@ int main(void){
   send_pkt(&fb,0x71,0x4F,2,par,2,"N1:HTTP://10.0.0.5/s\0",21);
   fujibus_http_body(&fb,body,50); fujibus_http_done(&fb,207,0,0); drain(&fb,f);
   send_pkt(&fb,0x71,0x43,0,0,0,0,0); n=drain(&fb,f); m=decode(f,n,pk); assert(pk[1]==0x15);
+  /* an N: answer longer than FUJI_N_MAX is not kept whole: the request ends "no connection" (207) */
+  {
+    static uint8_t big[4096]; unsigned k;
+    send_pkt(&fb,0x71,0x4F,2,par,2,"N1:HTTP://10.0.0.5/big\0",23);
+    for(k=0;k<FUJI_N_MAX/4096;k++) fujibus_http_body(&fb,big,sizeof big);
+    fujibus_http_body(&fb,big,1); /* one past the cap */
+    fujibus_http_body(&fb,big,10); /* later pieces are ignored */
+    fujibus_http_done(&fb,1,0,0); drain(&fb,f);
+    send_pkt(&fb,0x71,0x53,0,0,0,0,0); n=drain(&fb,f); m=decode(f,n,pk); assert(m==10&&pk[6]==0&&pk[7]==0&&pk[9]==207);
+    send_pkt(&fb,0x71,0x43,0,0,0,0,0); drain(&fb,f);
+    /* exactly the cap is kept */
+    send_pkt(&fb,0x71,0x4F,2,par,2,"N1:HTTP://10.0.0.5/big\0",23);
+    for(k=0;k<FUJI_N_MAX/4096;k++) fujibus_http_body(&fb,big,sizeof big);
+    fujibus_http_done(&fb,1,0,0); drain(&fb,f);
+    send_pkt(&fb,0x71,0x53,0,0,0,0,0); n=drain(&fb,f); m=decode(f,n,pk); assert(m==10&&pk[9]==1&&pk[6]==255&&pk[7]==255); /* kept whole (STATUS shows 65535 at most) */
+    send_pkt(&fb,0x71,0x43,0,0,0,0,0); drain(&fb,f);
+    /* the next answer starts clean */
+    send_pkt(&fb,0x71,0x4F,2,par,2,"N1:HTTP://10.0.0.5/s\0",21);
+    fujibus_http_body(&fb,body,12); fujibus_http_done(&fb,1,0,0); drain(&fb,f);
+    send_pkt(&fb,0x71,0x53,0,0,0,0,0); n=drain(&fb,f); m=decode(f,n,pk); assert(pk[6]==12&&pk[7]==0&&pk[9]==1);
+    send_pkt(&fb,0x71,0x43,0,0,0,0,0); drain(&fb,f);
+  }
   /* the clock from the host's now(): 2023-11-14 22:13:20 UTC, and a leap day, and the epoch */
   {
     fujibus_t ft; uint8_t z=0; static const struct{uint32_t t;uint8_t c[6];const char*iso;}T[]={
