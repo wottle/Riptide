@@ -14,14 +14,40 @@
 # the card then also has Lagoon's file service for the Lisa's Lagoon tool (SMB, AFP and NFS
 # shares; docs/LISA.md, and docs/lisa.md in Lagoon's tree), and a larger pool for it.
 #
+# Both take the FujiNet's HTTPS client (src/lisa/fuji_http.c, 15 December 2026), which needs BearSSL 0.6:
+# sh tools/lisa/get-bearssl.sh puts it in deps/bearssl-0.6 (or give BEARSSL=DIR), and its anchors are made
+# from CA_BUNDLE (a PEM file of the certificate authorities to trust) with BearSSL's brssl.
+#
 # The ARM build needs a GCC for AArch64 that takes -mbig-endian: ARMCC and ARMLD from the
 # environment, or the first found of aarch64-linux-gnu- (Debian, Ubuntu), aarch64_be-none-linux-gnu-
 # (Arm's), aarch64-elf-, aarch64-none-elf-, aarch64-unknown-linux-gnu- (Homebrew).
 BUILD    := build/lisa
 PYTHON   ?= python3
+.DEFAULT_GOAL := host
 CORE_SRC := $(wildcard src/core/*.c)
-CARD_SRC := src/lisa/card_rt.c src/lisa/card_os.c src/lisa/card_con.c src/lisa/card_cmd.c src/lisa/ltcp.c src/lisa/ltcp_prov.c src/lisa/fujibus.c
+CARD_SRC := src/lisa/card_rt.c src/lisa/card_os.c src/lisa/card_con.c src/lisa/card_cmd.c src/lisa/ltcp.c src/lisa/ltcp_prov.c src/lisa/fujibus.c \
+            src/lisa/fuji_http.c
 HDRS     := $(wildcard include/rt/*.h src/core/*.h src/lisa/*.h)
+
+# ---- BearSSL, for fuji_http.c (15 December 2026) ----
+BEARSSL   ?= deps/bearssl-0.6
+CA_BUNDLE ?= /etc/ssl/certs/ca-certificates.crt
+BEARSSL_SRC := $(shell cd $(BEARSSL)/src 2> /dev/null && find . -name '*.c' | sed 's|^\./||' | sort)
+# no system calls of its own (the card seeds it and gives it the time), and plain C only: the same code on the
+# host as on the card (no AES-NI, SSE2, RDRAND or POWER8 paths)
+BRDEFS := -DBR_USE_URANDOM=0 -DBR_USE_UNIX_TIME=0 -DBR_USE_WIN32_RAND=0 -DBR_USE_WIN32_TIME=0 -DBR_RDRAND=0 \
+          -DBR_AES_X86NI=0 -DBR_SSE2=0 -DBR_POWER8=0
+BRINC  := -I$(BEARSSL)/inc -I$(BEARSSL)/src
+$(BEARSSL)/inc/bearssl.h:
+	@echo "Makefile.lisa: no BearSSL in $(BEARSSL): sh tools/lisa/get-bearssl.sh (or give BEARSSL=DIR)"; exit 1
+# BearSSL's brssl, which turns a CA bundle into its anchors
+$(BUILD)/brssl: | $(BEARSSL)/inc/bearssl.h
+	@mkdir -p $(BUILD)/brssl-build
+	$(MAKE) -C $(BEARSSL) BUILD=$(abspath $(BUILD))/brssl-build $(abspath $(BUILD))/brssl-build/brssl
+	cp $(BUILD)/brssl-build/brssl $@
+$(BUILD)/fuji_ta.c: tools/lisa/mkta.py $(CA_BUNDLE) | $(BUILD)/brssl
+	$(BUILD)/brssl ta $(CA_BUNDLE) > $(BUILD)/fuji_ta_raw.c
+	$(PYTHON) -I tools/lisa/mkta.py -o $@ $(BUILD)/fuji_ta_raw.c
 
 # ---- Lagoon's file service (LAGOON=DIR), 15 December 2026 ----
 ifneq ($(LAGOON),)
@@ -37,22 +63,36 @@ endif
 HOSTCC     ?= cc
 HOSTCFLAGS ?= -O2 -g
 HOSTCFLAGS += -std=gnu99 -Wall -Wextra -Wno-unused-parameter -Wno-sign-compare -Wshadow -Wpointer-arith \
-              -Wstrict-prototypes -Iinclude -Iinclude/rt -Isrc/lisa
+              -Wstrict-prototypes -Iinclude -Iinclude/rt -Isrc/lisa -I$(BEARSSL)/inc
 ifeq ($(SAN),1)
   HOSTCFLAGS += -fsanitize=address,undefined -fno-omit-frame-pointer
 endif
 HOST_OBJ := $(patsubst src/%.c,$(BUILD)/host/%.o,$(CORE_SRC) $(CARD_SRC) src/lisa/port_host.c)
 HOST_LOBJ := $(patsubst $(LAGOON)/src/%.c,$(BUILD)/host/lagoon/%.o,$(LAGOON_SRC))
+HOST_BOBJ := $(patsubst %.c,$(BUILD)/host/bearssl/%.o,$(BEARSSL_SRC))
 
 host: $(BUILD)/riptide-lisacard
-$(BUILD)/host/%.o: src/%.c $(HDRS)
+$(BUILD)/host/%.o: src/%.c $(HDRS) | $(BEARSSL)/inc/bearssl.h
 	@mkdir -p $(dir $@)
 	$(HOSTCC) $(HOSTCFLAGS) $(CARD_DEFS) -c -o $@ $<
+$(BUILD)/host/bearssl/%.o: $(BEARSSL)/src/%.c
+	@mkdir -p $(dir $@)
+	$(HOSTCC) -O2 -g -std=gnu99 $(BRDEFS) $(BRINC) -c -o $@ $<
+$(BUILD)/host/fuji_ta.o: $(BUILD)/fuji_ta.c
+	@mkdir -p $(dir $@)
+	$(HOSTCC) -O2 -std=gnu99 $(BRINC) -c -o $@ $<
 $(BUILD)/host/lagoon/%.o: $(LAGOON)/src/%.c $(HDRS) $(LAGOON_HDRS)
 	@mkdir -p $(dir $@)
 	$(HOSTCC) $(HOSTCFLAGS) $(CARD_DEFS) $(LAGOON_CFLAGS) -c -o $@ $<
-$(BUILD)/riptide-lisacard: $(HOST_OBJ) $(HOST_LOBJ)
-	$(HOSTCC) $(HOSTCFLAGS) -o $@ $(HOST_OBJ) $(HOST_LOBJ)
+$(BUILD)/riptide-lisacard: $(HOST_OBJ) $(HOST_BOBJ) $(BUILD)/host/fuji_ta.o $(HOST_LOBJ)
+	$(HOSTCC) $(HOSTCFLAGS) -o $@ $(HOST_OBJ) $(HOST_BOBJ) $(BUILD)/host/fuji_ta.o $(HOST_LOBJ)
+
+# for tests/lisa/fuji_http_run.sh, which links the card's objects with a port and anchors of its own
+fuji-http-test-deps: $(HOST_OBJ) $(HOST_BOBJ) $(BUILD)/brssl
+print-fuji-http-test-objs:
+	@echo $(filter-out $(BUILD)/host/lisa/port_host.o,$(HOST_OBJ)) $(HOST_BOBJ)
+print-bearssl-inc:
+	@echo $(BEARSSL)/inc
 
 check: $(BUILD)/riptide-lisacard
 	$(HOSTCC) -std=gnu99 -Wall -Wextra -Iinclude -Iinclude/rt -Isrc/lisa -o $(BUILD)/t_slip tests/lisa/t_slip.c src/lisa/slip.c
@@ -65,6 +105,7 @@ check: $(BUILD)/riptide-lisacard
 	$(BUILD)/t_fujibus_media
 	sh tests/lisa/run.sh
 	sh tests/lisa/ltcp_run.sh
+	sh tests/lisa/fuji_http_run.sh
 
 # ---- the ARM image ----
 ARM_PREFIXES := aarch64-linux-gnu- aarch64_be-none-linux-gnu- aarch64-elf- aarch64-none-elf- aarch64-unknown-linux-gnu-
@@ -79,18 +120,27 @@ ARMINC := $(shell $(ARMCC) -print-file-name=include 2> /dev/null)
 ARMCFLAGS := -mbig-endian -march=armv8-a -O2 -std=gnu99 -ffreestanding -fno-builtin -fno-pic -fno-pie -mcmodel=small \
              -mno-outline-atomics -fno-stack-protector -fno-asynchronous-unwind-tables -fno-unwind-tables \
              -fno-math-errno -ffunction-sections -fdata-sections -Wall -Wno-unused-parameter \
-             -nostdinc -isystem $(ARMINC) -Isrc/amiga/include -Iinclude -Iinclude/rt -Isrc/lisa -I$(SDK)
+             -nostdinc -isystem $(ARMINC) -Isrc/amiga/include -Iinclude -Iinclude/rt -Isrc/lisa -I$(SDK) -I$(BEARSSL)/inc
+# BearSSL's inner.h takes <limits.h>: the compiler's own, told not to go on to a C library's (there is none)
+BRARM := -D_LIBC_LIMITS_H_
 ARM_OBJ := $(patsubst src/%.c,$(BUILD)/arm/%.o,src/lisa/port_arm.c $(CARD_SRC) $(CORE_SRC) src/amiga/libc.c) \
-           $(patsubst $(LAGOON)/src/%.c,$(BUILD)/arm/lagoon/%.o,$(LAGOON_SRC))
+           $(patsubst $(LAGOON)/src/%.c,$(BUILD)/arm/lagoon/%.o,$(LAGOON_SRC)) \
+           $(patsubst %.c,$(BUILD)/arm/bearssl/%.o,$(BEARSSL_SRC)) $(BUILD)/arm/fuji_ta.o
 ARMLDQUIET := $(shell $(ARMLD) --help 2> /dev/null | grep -q -e --no-warn-rwx-segments && echo --no-warn-rwx-segments)
 
 arm: arm-check $(BUILD)/lisa-net.a68
 arm-check:
 	@test -n "$(AURORA68)" && test -f "$(SDK)/a68arm.h" || { echo "Makefile.lisa: give AURORA68=<an Aurora68 source tree> (its sdk/native is needed)"; exit 1; }
 	@command -v $(ARMCC) > /dev/null || { echo "Makefile.lisa: no AArch64 compiler found (set ARMCC and ARMLD)"; exit 1; }
-$(BUILD)/arm/%.o: src/%.c $(HDRS)
+$(BUILD)/arm/%.o: src/%.c $(HDRS) | $(BEARSSL)/inc/bearssl.h
 	@mkdir -p $(dir $@)
 	$(ARMCC) $(ARMCFLAGS) $(CARD_DEFS) -c -o $@ $<
+$(BUILD)/arm/bearssl/%.o: $(BEARSSL)/src/%.c
+	@mkdir -p $(dir $@)
+	$(ARMCC) $(ARMCFLAGS) -Wno-all -fno-strict-aliasing $(BRDEFS) -DBR_LOMUL=0 -DBR_64=1 $(BRARM) $(BRINC) -c -o $@ $<
+$(BUILD)/arm/fuji_ta.o: $(BUILD)/fuji_ta.c
+	@mkdir -p $(dir $@)
+	$(ARMCC) $(ARMCFLAGS) $(BRINC) -c -o $@ $<
 $(BUILD)/arm/lagoon/%.o: $(LAGOON)/src/%.c $(HDRS) $(LAGOON_HDRS)
 	@mkdir -p $(dir $@)
 	$(ARMCC) $(ARMCFLAGS) $(CARD_DEFS) $(LAGOON_CFLAGS) -c -o $@ $<
@@ -148,6 +198,7 @@ $(BUILD)/LisaTCP.n68: $(BUILD)/LisaTCP.elf tools/mkn68.py
 
 clean:
 	rm -f $(N68_OBJ) $(BUILD)/t_slip $(BUILD)/LisaTCP.elf $(BUILD)/LisaTCP.n68 $(BUILD)/LisaTCP.map
-	rm -f $(HOST_OBJ) $(HOST_OBJ:.o=.d) $(HOST_LOBJ) $(ARM_OBJ) $(BUILD)/riptide-lisacard $(BUILD)/lisa-net.elf $(BUILD)/lisa-net.a68 \
+	rm -f $(HOST_OBJ) $(HOST_OBJ:.o=.d) $(HOST_LOBJ) $(HOST_BOBJ) $(ARM_OBJ) $(BUILD)/host/fuji_ta.o $(BUILD)/fuji_ta.c \
+	      $(BUILD)/fuji_ta_raw.c $(BUILD)/riptide-lisacard $(BUILD)/lisa-net.elf $(BUILD)/lisa-net.a68 \
 	      $(BUILD)/lisa-net.map $(BUILD)/mkblob.txt
-.PHONY: host arm arm-check check clean native
+.PHONY: host arm arm-check check clean native fuji-http-test-deps print-fuji-http-test-objs print-bearssl-inc

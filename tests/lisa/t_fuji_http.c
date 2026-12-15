@@ -1,0 +1,317 @@
+/*
+ * t_fuji_http.c - the card's HTTP and HTTPS client (src/lisa/fuji_http.c) against tests/lisa/https_peer.py,
+ * through the card as it runs (15 December 2026).
+ *
+ * This is the card's process (build/lisa's host objects) with a port of its own in port_host.c's place:
+ * the frames go straight to and from a TAP interface that tests/lisa/fuji_http_run.sh made, and the tests
+ * run in the card's first turn, calling fuji_http_poll() and then card_turn() as the card's FujiNet will
+ * every turn. The certificates are checked against the test's CA (the anchors fuji_http_run.sh made).
+ *
+ *   t_fuji_http TAPNAME [-v]          exit 0 if every check passed
+ * SPDX-License-Identifier: GPL-2.0-only
+ */
+#include "card.h"
+#include "fuji_http.h"
+#include "fujibus.h"
+#include <stdio.h>
+#include <stdlib.h>
+#include <unistd.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <poll.h>
+#include <time.h>
+#include <sys/ioctl.h>
+
+#define TUNSETIFF 0x400454CAu
+#define IFF_TAP   0x0002
+#define IFF_NO_PI 0x1000
+
+static union { struct lisacard_block b; u8 all[LISACARD_FILES_BYTES]; } block;
+static int tap = -1, verbose, depth, failures, checks;
+static u8 pending[2048];
+static int pending_len;
+static const u8 mac[6] = { 0x02, 0x4c, 0x49, 0x53, 0x41, 0x05 };
+
+/* ---- the port ---- */
+static void frames_out(void)
+{
+	u32 n = rt_ntohs(block.b.tx_len), at = 0;
+	if (n > LISACARD_FRAMES)
+		n = LISACARD_FRAMES;
+	while (at + 2 <= n) {
+		u32 len = rt_get_be16(block.b.tx + at);
+		if (at + 2 + len > n)
+			break;
+		if (write(tap, block.b.tx + at + 2, len) < 0 && verbose)
+			perror("t_fuji_http: tap write");
+		at += 2 + ((len + 1) & ~1u);
+	}
+	block.b.tx_len = 0;
+}
+static void frames_in(void)
+{
+	u32 at = 0;
+	struct pollfd p = { tap, POLLIN, 0 };
+	if (!pending_len && rt_ntohs(block.b.card_flags) == 0)
+		poll(&p, 1, 1);                         /* nothing to do: a moment for the peer */
+	for (;;) {
+		int n = pending_len;
+		if (!n) {
+			n = (int)read(tap, pending, sizeof pending);
+			if (n <= 0)
+				break;
+		}
+		if (n > (int)LISACARD_FRAME_MAX) {
+			pending_len = 0;
+			continue;
+		}
+		if (at + 2 + ((n + 1) & ~1) > LISACARD_FRAMES) {
+			pending_len = n;                    /* the next turn's */
+			break;
+		}
+		rt_put_be16(block.b.rx + at, (u16)n);
+		memcpy(block.b.rx + at + 2, pending, (size_t)n);
+		at += 2 + (((u32)n + 1) & ~1u);
+		pending_len = 0;
+	}
+	block.b.rx_len = rt_htons((u16)at);
+	block.b.host_flags = rt_htons(LISACARD_H_NET | LISACARD_H_LINK | (pending_len ? LISACARD_H_MORE : 0));
+}
+static void run_tests(void);
+struct lisacard_block *port_exchange(int *end)
+{
+	frames_out();
+	if (depth == 0) {                           /* the card's first wait: the tests, turn by turn */
+		depth++;
+		run_tests();
+		*end = 1;
+		return &block.b;
+	}
+	frames_in();
+	block.b.out_len = 0;
+	return &block.b;
+}
+u32 port_block_bytes(void) { return LISACARD_FILES_BYTES; }
+u64 port_micros(void)
+{
+	struct timespec ts;
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	return (u64)ts.tv_sec * 1000000u + (u64)(ts.tv_nsec / 1000);
+}
+void port_log(const char *line)
+{
+	if (verbose)
+		fprintf(stderr, "riptide: %s\n", line);
+}
+void port_entropy(void *buf, u32 len)
+{
+	int fd = open("/dev/urandom", O_RDONLY);
+	memset(buf, 0, len);
+	if (fd >= 0) {
+		if (read(fd, buf, len) < 0)
+			memset(buf, 0, len);
+		close(fd);
+	}
+}
+
+/* ---- the tests ---- */
+static struct fuji_http h;
+static u8 *got;
+static size_t got_len, got_room;
+static int done_calls, done_status, body_calls, cancel_after_body;
+
+static void on_body(void *ctx, const uint8_t *p, size_t n)
+{
+	(void)ctx;
+	body_calls++;
+	if (got_len + n > got_room) {
+		got_room = (got_len + n) * 2;
+		got = realloc(got, got_room);
+	}
+	memcpy(got + got_len, p, n);
+	got_len += n;
+	if (cancel_after_body)
+		fuji_http_cancel(&h);
+}
+static void on_done(void *ctx, int status)
+{
+	(void)ctx;
+	done_calls++;
+	done_status = status;
+}
+static void check(int ok, const char *what)
+{
+	checks++;
+	if (!ok)
+		failures++;
+	printf("%s %s\n", ok ? "ok  " : "FAIL", what);
+	fflush(stdout);
+}
+static void turns_ms(u32 ms)
+{
+	u32 t0 = rt_now_ms();
+	while (rt_now_ms() - t0 < ms) {
+		fuji_http_poll(&h);
+		card_turn();
+	}
+}
+/* one request, to its end (or 60 s): the status on_done gave, or -1 if it never came */
+static int fetch(const char *method, const char *url, const u8 *body, size_t len)
+{
+	u32 t0 = rt_now_ms();
+	got_len = 0;
+	done_calls = body_calls = 0;
+	done_status = -1;
+	if (fuji_http_start(&h, method, url, body, len, on_body, on_done, NULL) != 0) {
+		printf("     %s %s: not started\n", method, url);
+		return -2;
+	}
+	while (!done_calls && rt_now_ms() - t0 < 60000) {
+		fuji_http_poll(&h);
+		card_turn();
+	}
+	if (verbose)
+		printf("     %s %s: status %d, %lu bytes, %u ms\n", method, url, done_status, (unsigned long)got_len,
+		       (unsigned)(rt_now_ms() - t0));
+	turns_ms(20);                               /* nothing more may come */
+	return done_calls == 1 ? done_status : -1;
+}
+static int body_is(const void *want, size_t n) { return got_len == n && !memcmp(got, want, n); }
+
+static void run_tests(void)
+{
+	struct rt_dhcp_info di;
+	static u8 big[100000], post[300], closed[12000], post_big[40000];
+	u32 t0 = rt_now_ms();
+	size_t i;
+	int r;
+
+	for (i = 0; i < sizeof big; i++)
+		big[i] = (u8)((i * 31 + (i >> 8)) & 255);
+	for (i = 0; i < sizeof post; i++)
+		post[i] = (u8)(i * 7 + 3);
+	for (i = 0; i < sizeof post_big; i++)
+		post_big[i] = (u8)(i * 13 + (i >> 9));
+	for (i = 0; i < sizeof closed; i++)
+		closed[i] = (u8)"closed body\n"[i % 12];
+
+	/* an address first, from the peer's DHCP server */
+	memset(&di, 0, sizeof di);
+	while (rt_now_ms() - t0 < 30000) {
+		card_turn();
+		if (card_nif() && rt_dhcp_get_info(card_nif(), &di) >= 0 && di.addr)
+			break;
+	}
+	check(di.addr != 0, "the card has an address from DHCP");
+	if (!di.addr)
+		return;
+	check(rt_wallclock() == 0, "Riptide's clock is not set (the certificate checks need the host's time)");
+
+	fuji_http_allow_local(1);                   /* the test network is 198.18.85.0/24, a private range */
+	r = fetch("GET", "http://peer.lisa.test:8080/hello", NULL, 0);
+	check(r == FUJI_ST_OK && body_is("hello\n", 6), "GET http://peer/hello: \"hello\\n\", OK");
+
+	fuji_http_set_time(1765000000u);
+	r = fetch("GET", "https://peer.lisa.test:8443/hello", NULL, 0);
+	check(r == FUJI_ST_OK && body_is("hello\n", 6), "clock unset, fuji_http_set_time(1765000000): handshake, OK");
+	fuji_http_set_time(2300000000u);            /* 2042: the peer's certificate ran out in 2040 */
+	r = fetch("GET", "https://peer.lisa.test:8443/hello", NULL, 0);
+	check(r == FUJI_ST_NOCONN && got_len == 0, "fuji_http_set_time(2042): the expired certificate is refused");
+	fuji_http_set_time(1765000000u);
+
+	r = fetch("GET", "https://peer.lisa.test:8443/big", NULL, 0);
+	check(r == FUJI_ST_OK && body_is(big, sizeof big), "GET https://peer/big: 100,000 bytes chunked, exact");
+	r = fetch("GET", "https://peer.lisa.test:8443/redirect", NULL, 0);
+	check(r == FUJI_ST_OK && body_is("hello\n", 6), "https://peer/redirect (302 to https://peer/hello): \"hello\\n\"");
+	r = fetch("GET", "https://peer.lisa.test:8443/redirect-rel", NULL, 0);
+	check(r == FUJI_ST_OK && body_is("hello\n", 6), "a redirect to a path (301 to /hello): \"hello\\n\"");
+	r = fetch("GET", "https://peer.lisa.test:8444/hello", NULL, 0);
+	check(r == FUJI_ST_NOCONN && got_len == 0, "a certificate not signed by the anchors: NOCONN, no body");
+	r = fetch("POST", "https://peer.lisa.test:8443/echo", post, sizeof post);
+	check(r == FUJI_ST_OK && body_is(post, sizeof post), "POST https://peer/echo, 300 bytes: the same 300 back");
+	r = fetch("POST", "https://peer.lisa.test:8443/echo", post_big, sizeof post_big);
+	check(r == FUJI_ST_OK && body_is(post_big, sizeof post_big), "POST https, 40,000 bytes: the same back");
+	r = fetch("POST", "http://peer.lisa.test:8080/echo", post_big, sizeof post_big);
+	check(r == FUJI_ST_OK && body_is(post_big, sizeof post_big), "POST http, 40,000 bytes: the same back");
+	r = fetch("POST", "https://peer.lisa.test:8443/see-other", post, sizeof post);
+	check(r == FUJI_ST_OK && body_is("hello\n", 6), "POST answered 303: a GET of the new place");
+	r = fetch("GET", "https://peer.lisa.test:8443/missing", NULL, 0);
+	check(r == FUJI_ST_NOTFOUND && got_len == 0, "GET https://peer/missing (404): NOTFOUND, no body");
+	r = fetch("GET", "https://peer.lisa.test:8443/close", NULL, 0);
+	check(r == FUJI_ST_OK && body_is(closed, sizeof closed), "a body to the connection's close: 12,000 bytes");
+	r = fetch("GET", "https://peer.lisa.test:8443/redirect-http", NULL, 0);
+	check(r == FUJI_ST_NOCONN && got_len == 0, "a redirect to http://: NOCONN (https only)");
+	r = fetch("GET", "https://peer.lisa.test:8443/loop", NULL, 0);
+	check(r == FUJI_ST_NOCONN && got_len == 0, "a redirect loop: NOCONN after 5");
+	r = fetch("GET", "http://nowhere.lisa.test:8080/hello", NULL, 0);
+	check(r == FUJI_ST_NOCONN, "a name that does not exist: NOCONN");
+
+	/* one at a time; cancelling is quiet */
+	r = fuji_http_start(&h, "GET", "https://peer.lisa.test:8443/big", NULL, 0, on_body, on_done, NULL);
+	check(r == 0 && fuji_http_busy(&h), "a request runs: busy");
+	check(fuji_http_start(&h, "GET", "https://peer.lisa.test:8443/hello", NULL, 0, on_body, on_done, NULL) != 0,
+	      "a second request while one runs is not started");
+	got_len = 0;
+	done_calls = body_calls = 0;
+	cancel_after_body = 1;
+	t0 = rt_now_ms();
+	while (!body_calls && rt_now_ms() - t0 < 30000) {
+		fuji_http_poll(&h);
+		card_turn();
+	}
+	cancel_after_body = 0;
+	turns_ms(1000);
+	check(body_calls == 1 && done_calls == 0 && !fuji_http_busy(&h),
+	      "cancelled from on_body: no more on_body, no on_done, not busy");
+	fuji_http_cancel(&h);                       /* idle: nothing happens */
+	r = fetch("GET", "https://peer.lisa.test:8443/hello", NULL, 0);
+	check(r == FUJI_ST_OK && body_is("hello\n", 6), "after a cancel the next request runs");
+	check(fuji_http_start(&h, "GET", "ftp://peer.lisa.test/x", NULL, 0, on_body, on_done, NULL) != 0 &&
+	      !fuji_http_busy(&h), "an ftp:// URL is not started");
+
+	/* no local or private address unless the test allows it */
+	fuji_http_allow_local(0);
+	r = fetch("GET", "https://peer.lisa.test:8443/hello?refused-a", NULL, 0);
+	check(r == FUJI_ST_NOCONN && got_len == 0, "a name that resolves to a private address: NOCONN");
+	r = fetch("GET", "https://198.18.85.1:8443/hello?refused-b", NULL, 0);
+	check(r == FUJI_ST_NOCONN && got_len == 0, "a private literal: NOCONN");
+	r = fetch("GET", "http://six.lisa.test:8080/hello?refused-c", NULL, 0);
+	check(r == FUJI_ST_NOCONN && got_len == 0, "a name with only a unique-local IPv6 address: NOCONN");
+	r = fetch("GET", "https://pub.lisa.test:8443/hello", NULL, 0);
+	check(r == FUJI_ST_OK && body_is("hello\n", 6), "a name with a public address: OK");
+	r = fetch("GET", "https://pub.lisa.test:8443/redirect", NULL, 0);
+	check(r == FUJI_ST_NOCONN && got_len == 0, "a redirect to a name with a private address: NOCONN");
+	r = fetch("GET", "https://pub.lisa.test:8443/redirect-ten", NULL, 0);
+	check(r == FUJI_ST_NOCONN && got_len == 0, "a redirect to a private literal: NOCONN");
+}
+
+int main(int argc, char **argv)
+{
+	u8 ifr[40];
+	if (argc < 2) {
+		fprintf(stderr, "usage: t_fuji_http TAPNAME [-v]\n");
+		return 2;
+	}
+	verbose = argc > 2 && !strcmp(argv[2], "-v");
+	if (verbose)
+		rt_log_level = RT_LOG_INFO;
+	tap = open("/dev/net/tun", O_RDWR | O_NONBLOCK);
+	memset(ifr, 0, sizeof ifr);
+	strncpy((char *)ifr, argv[1], 15);
+	*(short *)(ifr + 16) = IFF_TAP | IFF_NO_PI;
+	if (tap < 0 || ioctl(tap, TUNSETIFF, ifr) < 0) {
+		perror("t_fuji_http: the TAP interface");
+		return 1;
+	}
+	block.b.magic = rt_htonl(LISACARD_MAGIC);
+	block.b.version = rt_htons(LISACARD_VERSION);
+	block.b.cols = rt_htons(80);
+	block.b.rows = rt_htons(24);
+	block.b.host_flags = rt_htons(LISACARD_H_NET | LISACARD_H_LINK);
+	memcpy(block.b.hwaddr, mac, 6);
+	card_main(&block.b);
+	if (!checks)
+		failures++;
+	printf("t_fuji_http: %d checks, %d failed\n", checks, failures);
+	return failures ? 1 : 0;
+}

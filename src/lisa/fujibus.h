@@ -191,6 +191,11 @@ void fujibus_http_done(fujibus_t *fb, int status, const uint8_t *data, size_t le
 /* 1 if a URL authority (host[:port], maybe with userinfo) is one the host should not fetch for the Lisa. */
 int fujibus_host_is_local(const char *authority);
 
+/* 1 if an address (len 4: IPv4, len 16: IPv6, network order) is one the host should not reach for the
+ * Lisa: the rule fujibus_host_is_local() applies to literals (IPv4-mapped and other non-global IPv6
+ * addresses count as local).  Riptide's card checks each resolved address with it. */
+int fujibus_addr_is_local(const uint8_t *a, size_t len);
+
 /* SHA-256 of a buffer (used to check downloaded images). */
 void fujibus_sha256(const uint8_t *data, size_t len, uint8_t out[32]);
 

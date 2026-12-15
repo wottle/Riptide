@@ -37,9 +37,16 @@ One source, two builds, both from `Makefile.lisa`:
     make -f Makefile.lisa host
     make -f Makefile.lisa arm AURORA68=/path/to/Aurora68
 
-`host` makes `build/lisa/riptide-lisacard` with the PC's C compiler. It needs nothing else. This
-is the card for Aurora68's PC emulator (`lisarun --card build/lisa/riptide-lisacard`) and for
-the tests here. `SAN=1` builds it with the address and undefined-behaviour sanitizers.
+`host` makes `build/lisa/riptide-lisacard` with the PC's C compiler. This is the card for
+Aurora68's PC emulator (`lisarun --card build/lisa/riptide-lisacard`) and for the tests here.
+`SAN=1` builds it with the address and undefined-behaviour sanitizers.
+
+Both builds (15 December 2026) take the FujiNet's HTTP and HTTPS client (`src/lisa/fuji_http.c`),
+which needs BearSSL 0.6: `sh tools/lisa/get-bearssl.sh` downloads it into `deps/bearssl-0.6` (not
+kept in the repository; its SHA-256 is checked), or give `BEARSSL=DIR`. The certificate authorities
+the card trusts are made at build time from `CA_BUNDLE` (default `/etc/ssl/certs/ca-certificates.crt`)
+with BearSSL's `brssl` and `tools/lisa/mkta.py` into `build/lisa/fuji_ta.c`; their time is also the
+earliest the card's certificate checks will believe.
 
 `arm` makes `build/lisa/lisa-net.a68`, the image for the Pi's SD card. It needs:
 
@@ -241,3 +248,14 @@ passed, also with `SAN=1` and in the build with Lagoon (whose `files_run.sh` pas
 had no IPv6, so IPv6 was tried inside the card (`::1`) only. Not yet run: the provider in the ARM
 image on QEMU or a Pi. A Lisa program using it, Aurora68 Network on the LisaTCP unit through the
 kernel's card, was run in Aurora68's `lisarun` with this card as a process (LISATCP.md, section 15.4).
+
+The FujiNet's HTTP and HTTPS client (15 December 2026): `sh tests/lisa/fuji_http_run.sh`, also run
+by `make -f Makefile.lisa check`. As root it makes a test CA, a leaf it signs and a rogue CA's leaf
+with openssl, a TAP with the PC's end at 198.18.85.1 (private to the client) and 203.0.113.1 (public
+to it), starts `https_peer.py` (DHCP, names, HTTP on 8080, HTTPS on 8443 and the rogue one on 8444)
+and runs `t_fuji_http.c`, the card's objects with a port of its own and the test CA's anchors, which
+calls `fuji_http_poll()` and `card_turn()` as the card will: plain and TLS GETs, 100,000 chunked
+bytes, a body to the close, POST, 404, redirects (to a path, a loop, to http://), an untrusted
+certificate, an expired one by `fuji_http_set_time`, cancelling, and the refusal of local and private
+addresses (by name, literal, IPv6 and redirect). All passed, also with `SAN=1`. Not yet run: the
+client in the ARM image (it is linked only once the card's FujiNet calls it).

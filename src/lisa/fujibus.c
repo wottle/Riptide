@@ -342,7 +342,8 @@ static const char *strip_unit(const char *spec)
  *     6to4 and Teredo, which embed IPv4 addresses);
  *   - numeric-looking hosts the system parser rejects (a backend might accept them).
  * Limits: a hostname that merely RESOLVES to a private address, and redirects to one,
- * are not caught here. */
+ * are not caught here (Riptide's card: its HTTP client, fuji_http.c, checks each resolved
+ * address with fujibus_addr_is_local() and each redirect's host with this). */
 
 #ifndef FB_NO_INET
 #include <arpa/inet.h>
@@ -356,6 +357,24 @@ static int v4_blocked(uint32_t a) /* host byte order */
          (o0 == 169 && o1 == 254) || (o0 == 172 && o1 >= 16 && o1 <= 31) || (o0 == 192 && o1 == 168) ||
          (o0 == 192 && o1 == 0 && ((a >> 8) & 255) == 0) /* 192.0.0.0/24 */ ||
          (o0 == 198 && (o1 == 18 || o1 == 19)) /* benchmarking */;
+}
+
+/* Riptide (Lisa card), 15 December 2026: the address rule on its own, so that the card's HTTP client
+ * (fuji_http.c) checks every address a name resolves to, and every redirect's, by the same rule. */
+int fujibus_addr_is_local(const uint8_t *a, size_t len)
+{
+  if (len == 4)
+    return v4_blocked((uint32_t)a[0] << 24 | (uint32_t)a[1] << 16 | (uint32_t)a[2] << 8 | a[3]);
+  if (len != 16)
+    return 1;
+  /* only global unicast 2000::/3, and not 6to4 (2002::/16) or Teredo (2001:0::/32) */
+  if ((a[0] & 0xE0) != 0x20)
+    return 1;
+  if (a[0] == 0x20 && a[1] == 0x02)
+    return 1;
+  if (a[0] == 0x20 && a[1] == 0x01 && a[2] == 0 && a[3] == 0)
+    return 1;
+  return 0;
 }
 
 #ifdef FB_NO_INET
@@ -413,14 +432,7 @@ int fujibus_host_is_local(const char *authority)
         return 1;
     if (inet_pton(AF_INET6, h, &a6) != 1)
       return 1;
-    /* only global unicast 2000::/3, and not 6to4 (2002::/16) or Teredo (2001:0::/32) */
-    if ((a6.s6_addr[0] & 0xE0) != 0x20)
-      return 1;
-    if (a6.s6_addr[0] == 0x20 && a6.s6_addr[1] == 0x02)
-      return 1;
-    if (a6.s6_addr[0] == 0x20 && a6.s6_addr[1] == 0x01 && a6.s6_addr[2] == 0 && a6.s6_addr[3] == 0)
-      return 1;
-    return 0;
+    return fujibus_addr_is_local(a6.s6_addr, 16);
 #endif
   }
 

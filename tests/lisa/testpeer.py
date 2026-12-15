@@ -166,7 +166,11 @@ def serve(addr, port, fn, path):
         threading.Thread(target=lambda: (fn(c, path), c.close()), daemon=True).start()
 
 
-def dns(addr):
+def dns(addr, names=None):
+    """names: {name: ([IPv4 addresses], [IPv6 addresses])} (tests/lisa/https_peer.py's); pc.lisa.test,
+    ADDR, without it"""
+    if names is None:
+        names = {'pc.lisa.test': ([addr], [])}
     s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     s.bind((addr, 53))
     while True:
@@ -179,12 +183,14 @@ def dns(addr):
             at += 1 + q[at]
         qtype = struct.unpack('>H', q[at + 1:at + 3])[0] if at + 5 <= len(q) else 0
         question = q[12:at + 5]
-        known = '.'.join(labels) == 'pc.lisa.test'
-        if known and qtype == 1:
-            ans = b'\xc0\x0c' + struct.pack('>HHIH', 1, 1, 60, 4) + socket.inet_aton(addr)
-            s.sendto(q[:2] + struct.pack('>HHHHH', 0x8580, 1, 1, 0, 0) + question + ans, who)
-        else:
-            s.sendto(q[:2] + struct.pack('>HHHHH', 0x8580 if known else 0x8583, 1, 0, 0, 0) + question, who)
+        name = '.'.join(labels)
+        known = name in names
+        want = names[name][0] if known and qtype == 1 else names[name][1] if known and qtype == 28 else []
+        ans = b''
+        for a in want:
+            rdata = socket.inet_aton(a) if qtype == 1 else socket.inet_pton(socket.AF_INET6, a)
+            ans += b'\xc0\x0c' + struct.pack('>HHIH', qtype, 1, 60, len(rdata)) + rdata
+        s.sendto(q[:2] + struct.pack('>HHHHH', 0x8580 if known else 0x8583, 1, len(want), 0, 0) + question + ans, who)
 
 
 def dhcp(ifname, addr, lease, path):
