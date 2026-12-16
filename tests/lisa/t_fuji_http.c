@@ -240,6 +240,80 @@ static int fetch_window(const char *url, size_t window, size_t per_ms, size_t pa
 	return done_calls == 1 ? done_status : -1;
 }
 
+/* ---- resuming a GET cut short (18 December 2026) ---- */
+static int log_count(const char *s)
+{
+	int n = 0;
+	const char *p = logbuf;
+	while ((p = strstr(p, s)) != NULL) {
+		n++;
+		p += strlen(s);
+	}
+	return n;
+}
+static const u8 *rbody;                         /* https_peer.py's RBODY: HUGE's first 200,000 bytes */
+#define RBODY_LEN 200000u
+static int resumed(const char *url, int resumes, int windowed)
+{
+	int r;
+	log_clear();
+	r = windowed ? fetch_window(url, 32767, 64, 0, 0) : fetch("GET", url, NULL, 0);
+	if (verbose)
+		printf("     %d resumes logged\n", log_count("fuji_http: resuming"));
+	return r == FUJI_ST_OK && body_is(rbody, RBODY_LEN) && log_count("fuji_http: resuming") == resumes &&
+	       !log_has("fuji_http: failed");
+}
+static void resume_tests(void)
+{
+	int r;
+	check(resumed("https://peer.lisa.test:8443/cut-rst/a/1", 1, 0) &&
+	      log_has("fuji_http: resuming (try 1 of 3) after: receive failed (error ") &&
+	      log_has("; 30000 body bytes delivered, 170000 to come"),
+	      "https, reset (RST) after 30,000 of 200,000 bytes: resumed once with a Range, byte-exact; the log says why");
+	check(resumed("http://peer.lisa.test:8080/cut-rst/b/1", 1, 0), "http, reset after 30,000 bytes: resumed once, byte-exact");
+	check(resumed("https://peer.lisa.test:8443/cut-close/c/1", 1, 0) &&
+	      log_has("after: closed without TLS's close_notify; 30000 body bytes delivered"),
+	      "https, closed without close_notify after 30,000 bytes: resumed once, byte-exact");
+	check(resumed("http://peer.lisa.test:8080/cut-close/d/1", 1, 0) &&
+	      log_has("after: closed before the answer's end; 30000 body bytes delivered"),
+	      "http, closed before the Content-Length's end: resumed once, byte-exact");
+	check(resumed("https://peer.lisa.test:8443/cut-rst/e/2", 2, 0) && log_has("(try 2 of 3)") &&
+	      log_has("; 60000 body bytes delivered, 140000 to come"), "https, cut twice: two resumes, byte-exact");
+	check(resumed("http://peer.lisa.test:8080/cut-close/f/3", 3, 0), "http, cut three times (the limit): three resumes, byte-exact");
+	check(resumed("https://peer.lisa.test:8443/cut-lm/g/1", 1, 0),
+	      "https, only a Last-Modified (If-Range is the date; the peer answers 200 if it is wrong): resumed, byte-exact");
+	check(resumed("https://peer.lisa.test:8443/redirect-cut/h", 1, 0),
+	      "https, a redirect, then a cut: resumed at the final URL (the first answers another redirect), byte-exact");
+	check(resumed("https://peer.lisa.test:8443/cut-rst/i/2", 2, 1),
+	      "https, cut twice while read through a 32 KiB window: byte-exact, the window never overfilled");
+	check(!lim_over, "  (never more than the window's room)");
+	log_clear();
+	r = fetch("GET", "https://peer.lisa.test:8443/cut-rst/j/4", NULL, 0);
+	check(r == FUJI_ST_NOCONN && got_len == 120000 && !memcmp(got, rbody, 120000) &&
+	      log_count("fuji_http: resuming") == 3 && log_has("fuji_http: failed: receive failed (error "),
+	      "https, cut four times: three resumes, then NOCONN (207) with the 120,000 bytes that came");
+	log_clear();
+	r = fetch("GET", "https://peer.lisa.test:8443/cut-200/k/1", NULL, 0);
+	check(r == FUJI_ST_NOCONN && got_len == 30000 && !memcmp(got, rbody, 30000) &&
+	      log_has("fuji_http: failed: a resume was answered HTTP 200, not 206"),
+	      "a resume answered 200 (the Range ignored): NOCONN, the 30,000 bytes only (no second copy)");
+	log_clear();
+	r = fetch("GET", "https://peer.lisa.test:8443/cut-badrange/l/1", NULL, 0);
+	check(r == FUJI_ST_NOCONN && got_len == 30000 && log_has("fuji_http: failed: a resume's Content-Range does not match"),
+	      "a resume answered 206 with a Content-Range a byte late: NOCONN, nothing more delivered");
+	log_clear();
+	r = fetch("GET", "https://peer.lisa.test:8443/cut-etag/m/1", NULL, 0);
+	check(r == FUJI_ST_NOCONN && got_len == 30000 && log_has("fuji_http: failed: a resume's ETag is not the first answer's"),
+	      "a resume answered 206 with another ETag (the file changed): NOCONN, nothing more delivered");
+	log_clear();
+	r = fetch("POST", "https://peer.lisa.test:8443/echo-cut", rbody, 40000);
+	check(r == FUJI_ST_NOCONN && got_len == 20000 && !log_has("fuji_http: resuming"),
+	      "a POST's answer reset half way: NOCONN, never resumed");
+	log_clear();
+	r = fetch("GET", "https://peer.lisa.test:8443/close-abrupt", NULL, 0);
+	check(r == FUJI_ST_NOCONN && !log_has("fuji_http: resuming"), "a body to the close (no length), cut: never resumed");
+}
+
 static void run_tests(void)
 {
 	struct rt_dhcp_info di;
@@ -259,6 +333,7 @@ static void run_tests(void)
 		closed[i] = (u8)"closed body\n"[i % 12];
 	for (i = 0; i < sizeof huge; i++)
 		huge[i] = (u8)((i * 131 + (i >> 11)) & 255);
+	rbody = huge;
 
 	/* an address first, from the peer's DHCP server */
 	memset(&di, 0, sizeof di);
@@ -314,8 +389,12 @@ static void run_tests(void)
 	r = fetch("GET", "https://peer.lisa.test:8443/reset", NULL, 0);
 	check(r == FUJI_ST_NOCONN && got_len == 20000 && !memcmp(got, huge, 20000),
 	      "https, an answer reset (RST) after 20,000 of its 50,000 bytes: NOCONN, the 20,000 delivered first");
-	check(log_has("fuji_http: failed: receive failed (error ") &&
+	/* 18 December 2026: the request is resumed first (a GET, 200, a Content-Length), but /reset ignores the Range */
+	check(log_has("fuji_http: resuming (try 1 of 3) after: receive failed (error ") &&
 	      log_has("; 20000 body bytes delivered, 30000 to come"), "the log says why: the receive failed (reset), 20000 of 50000");
+	check(log_has("fuji_http: failed: a resume was answered HTTP 200, not 206"),
+	      "/reset answers the resume's Range with 200 (the whole body again): NOCONN, nothing more delivered");
+	resume_tests();
 	log_clear();
 	r = fetch("GET", "https://peer.lisa.test:8443/no-such-test", NULL, 0);
 	check(r == FUJI_ST_NOCONN && log_has("fuji_http: failed: HTTP 500"), "an answer 500: NOCONN, and the log says HTTP 500");

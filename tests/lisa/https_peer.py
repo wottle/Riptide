@@ -23,6 +23,15 @@
 #                      /slow             HUGE's first 50,000 bytes, with Content-Length: 40,000, a 4.5 s pause, the rest
 #                      /reset            Content-Length: 50,000, 20,000 of them, then the connection reset (an RST)
 #                      /echo             (POST) the body back
+#                      /echo-cut         (POST) Content-Length: the body's length, half of it, then an RST (never resumed)
+#                      /cut-KIND/ID/N    18 December 2026, resuming: RBODY (200,000 bytes of HUGE) with Content-Length,
+#                                        an ETag and a Last-Modified; Range: bytes=S- is honoured (206, Content-Range)
+#                                        when If-Range is the validator (or absent). The first N connections for ID
+#                                        send 30,000 bytes of the body and are cut: KIND rst (an RST), close (closed,
+#                                        without close_notify over TLS); lm: as rst, only a Last-Modified (no ETag);
+#                                        200: a Range is ignored (200, the whole body again); badrange: the 206's
+#                                        Content-Range starts a byte late; etag: the 206 has another ETag
+#                      /redirect-cut/ID  302 to /cut-rst/ID/1
 #                      /missing          404, with a body the client must not hand on
 #                      /redirect         302 to https://peer.lisa.test:8443/hello
 #                      /redirect-rel     301 to /hello
@@ -58,11 +67,73 @@ def make_dc42():
 DC42 = make_dc42()
 
 
+RBODY = HUGE[:200000]
+ETAG, LMOD = '"lisa-1"', 'Tue, 15 Dec 2026 10:00:00 GMT'
+cuts_seen = {}
+cuts_lock = threading.Lock()
+
+
 def send_head(c, code, reason, headers):
     c.sendall(('HTTP/1.1 %d %s\r\n' % (code, reason) + ''.join('%s: %s\r\n' % h for h in headers) + '\r\n').encode())
 
 
-def answer(c, method, path, body):
+def cut(c, how):
+    """the connection cut mid-body: an RST, or closed (over TLS without close_notify); True: no close_notify"""
+    time.sleep(0.3)                                    # the client reads what came before the cut
+    if how != 'close':
+        c.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack('ii', 1, 0))
+    return True
+
+
+def ranged(c, path, hdr):
+    """/cut-KIND/ID/N (18 December 2026): True if the connection was cut"""
+    parts = path.split('/')
+    kind, key = parts[1][4:], parts[2]
+    limit = int(parts[3]) if len(parts) > 3 else 1
+    with cuts_lock:
+        n = cuts_seen.get(key, 0)
+        cuts_seen[key] = n + 1
+    etag = None if kind == 'lm' else ('"lisa-2"' if kind == 'etag' and n else ETAG)
+    rng, ifr, start = hdr.get('range', ''), hdr.get('if-range'), 0
+    if rng.startswith('bytes=') and rng.endswith('-') and kind != '200':
+        if kind == 'etag' or ifr is None or ifr == (etag or LMOD):
+            start = int(rng[6:-1])
+    total = len(RBODY)
+    heads = [('Content-Length', str(total - start)), ('Last-Modified', LMOD), ('Accept-Ranges', 'bytes'),
+             ('Connection', 'close')] + ([('ETag', etag)] if etag else [])
+    if start:
+        first = start + 1 if kind == 'badrange' else start
+        send_head(c, 206, 'Partial Content', heads + [('Content-Range', 'bytes %d-%d/%d' % (first, total - 1, total))])
+    else:
+        send_head(c, 200, 'OK', heads)
+    c.settimeout(120)                                  # the client may read slowly (a window)
+    if n < limit:
+        c.sendall(RBODY[start:start + 30000])
+        return cut(c, 'close' if kind == 'close' else 'rst')
+    c.sendall(RBODY[start:])
+    return False
+
+
+def answer(c, method, path, body, hdr):
+    """True if the connection ends without close_notify (an abrupt close, or an RST)"""
+    if path.startswith('/cut-'):
+        return ranged(c, path, hdr)
+    if path.startswith('/redirect-cut/'):
+        send_head(c, 302, 'Found', [('Location', '/cut-rst/%s/1' % path.split('/')[2]), ('Content-Length', '0'),
+                                    ('Connection', 'close')])
+        return False
+    if path == '/echo-cut':
+        send_head(c, 200, 'OK', [('Content-Length', str(len(body))), ('Connection', 'close')])
+        c.sendall(body[:len(body) // 2])
+        return cut(c, 'rst')
+    if path in ('/close-abrupt', '/reset'):
+        answer_old(c, method, path, body)
+        return True
+    answer_old(c, method, path, body)
+    return False
+
+
+def answer_old(c, method, path, body):
     if path.startswith('/hello'):
         send_head(c, 200, 'OK', [('Content-Type', 'text/plain'), ('Content-Length', '6'), ('Connection', 'close')])
         if method != 'HEAD':
@@ -163,10 +234,11 @@ def conn(c, path, tls, port):
             if not d:
                 break
             body += d
-        testpeer.log(path, 'req %d %s %s host=%s close=%d len=%d' % (
-            port, method, target, hdr.get('host', ''), hdr.get('connection', '').lower() == 'close', len(body)))
-        answer(c, method, target, body)
-        if tls and target not in ('/close-abrupt', '/reset'):   # TCP closed with no close_notify (/reset: an RST)
+        testpeer.log(path, 'req %d %s %s host=%s close=%d len=%d range=%s if-range=%s' % (
+            port, method, target, hdr.get('host', ''), hdr.get('connection', '').lower() == 'close', len(body),
+            hdr.get('range', '-'), hdr.get('if-range', '-').replace(' ', '_')))
+        abrupt = answer(c, method, target, body, hdr)
+        if tls and not abrupt:                         # else TCP closed with no close_notify (or an RST)
             try:
                 c.unwrap()
             except (ssl.SSLError, OSError):

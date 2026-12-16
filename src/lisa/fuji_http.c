@@ -37,8 +37,11 @@ extern const uint32_t fuji_build_time;
 #define FH_HOLD_MS    180000                    /* the body held back for room so long (nobody reads): it fails */
 #define FH_HEAD_MAX   4096
 #define FH_RX         2048
+#define FH_RESUMES    3                         /* a GET cut short is resumed so many times at most (18 December 2026) */
+#define FH_BACKOFF_MS 500                       /* before the first resume; doubled for each after it */
+#define FH_VALID      128                       /* the longest ETag or Last-Modified kept to check a resume against */
 
-enum { FH_IDLE, FH_FAIL, FH_NET, FH_RESOLVE, FH_CONNECT, FH_IO };
+enum { FH_IDLE, FH_FAIL, FH_NET, FH_RESOLVE, FH_CONNECT, FH_IO, FH_WAIT };
 enum { BODY_LENGTH, BODY_CHUNKED, BODY_CLOSE };
 enum { CH_SIZE, CH_EXT, CH_DATA, CH_DATA_END, CH_TRAILER };
 
@@ -78,6 +81,14 @@ struct fuji_http_x {
 	u32 delivered;                              /* body bytes given to on_body (for the failure's log line) */
 	int neterr;                                 /* the last send's or receive's error (a positive RT_E*) */
 	const char *why;                            /* fail_later's reason */
+	/* resuming (18 December 2026): a GET answered 200 with a Content-Length may be resumed with a Range */
+	u8 resumable;                               /* the first answer was such a one: total and the validators hold */
+	u8 resuming;                                /* a resume is under way: its answer must be the rest (206) */
+	u8 resumes;                                 /* how many were started */
+	u32 total;                                  /* the body's whole length (the first answer's Content-Length) */
+	u32 wait_ms;                                /* FH_WAIT: the pause before the next resume */
+	char etag[FH_VALID];                        /* the first answer's ETag (empty: none) */
+	char lastmod[FH_VALID];                     /* and its Last-Modified */
 	char location[FUJI_HTTP_URL_MAX];
 	u8 head[FH_HEAD_MAX];
 	u8 rx[FH_RX];
@@ -152,7 +163,9 @@ static void fail(struct fuji_http *h, const char *why)
 		rt_api_getsockopt(&ctx, x->fd, RT_IPPROTO_TCP, RT_TCP_INFO, &ti, &len);
 		err = so_error(x->fd);
 	}
-	if (x->in_body && x->mode == BODY_LENGTH)
+	if (x->resumable)
+		rt_snprintf(left, sizeof left, ", %lu to come", (unsigned long)(x->total - x->delivered));
+	else if (x->in_body && x->mode == BODY_LENGTH)
 		rt_snprintf(left, sizeof left, ", %lu to come", (unsigned long)x->left);
 	rt_log(RT_LOG_WARN, "fuji_http: failed: %s; %lu body bytes delivered%s", why, (unsigned long)x->delivered, left);
 	rt_log(RT_LOG_WARN, "fuji_http: tcp state %u error %d (last %d), %lu bytes in, window %lu, %lu zero windows "
@@ -162,12 +175,56 @@ static void fail(struct fuji_http *h, const char *why)
 	finish(h, FUJI_ST_NOCONN);
 }
 
+static void close_conn(struct fuji_http_x *x);
+
+/* A connection that ended before the body's end (an RST, a close without close_notify or before the Content-Length's
+   end, a TLS error, nothing for 30 s), or a resume's connection that could not be made: if the request is a GET
+   whose first answer was 200 with a Content-Length, it is resumed (18 December 2026; on the owner's Pi 3 over WiFi
+   a 267,776-byte bundle stopped once at 65%): after a pause (FH_BACKOFF_MS, doubled each time) a new connection to
+   the same (final) URL asks for the rest, Range: bytes=<delivered>-, If-Range: the first answer's validator, and
+   only a 206 whose Content-Range is exactly that rest of the same length, with the same ETag (or Last-Modified),
+   is taken (parse_head). on_body sees one body; the responder's window keeps serving the Lisa meanwhile. At most
+   FH_RESUMES times; anything else fails as before (NOCONN). One line at WARN says why, and which try it is. */
+static void fail_or_resume(struct fuji_http *h, const char *why)
+{
+	struct fuji_http_x *x = h->x;
+	struct rt_tcp_info ti;
+	u32 len = sizeof ti;
+	int err = 0;
+	if (!x->resumable || (!x->in_body && !x->resuming) || x->resumes >= FH_RESUMES || strcmp(x->method, "GET")) {
+		fail(h, why);
+		return;
+	}
+	memset(&ti, 0, sizeof ti);
+	if (x->fd >= 0) {
+		rt_api_getsockopt(&ctx, x->fd, RT_IPPROTO_TCP, RT_TCP_INFO, &ti, &len);
+		err = so_error(x->fd);
+	}
+	x->resumes++;
+	rt_log(RT_LOG_WARN, "fuji_http: resuming (try %u of %u) after: %s; %lu body bytes delivered, %lu to come; "
+	       "tcp state %u error %d (last %d)", x->resumes, FH_RESUMES, why, (unsigned long)x->delivered,
+	       (unsigned long)(x->total - x->delivered), ti.tcpi_state, err, x->neterr);
+	close_conn(x);
+	if (x->look) {
+		rt_dns_lookup_free(x->look);
+		x->look = NULL;
+	}
+	x->in_body = 0;
+	x->head_len = 0;
+	x->rx_at = x->rx_n = 0;
+	x->neterr = 0;
+	x->resuming = 1;
+	x->wait_ms = (u32)FH_BACKOFF_MS << (x->resumes - 1);
+	x->mark = rt_now_ms();
+	h->state = FH_WAIT;
+}
+
 /* a send or receive that failed: its error said (RT_ECONNRESET, 54, is the server's or a middlebox's reset) */
 static void fail_net(struct fuji_http *h, const char *what)
 {
 	char why[40];
 	rt_snprintf(why, sizeof why, "%s failed (error %d)", what, h->x->neterr);
-	fail(h, why);
+	fail_or_resume(h, why);
 }
 
 static void fail_later(struct fuji_http *h, const char *why)
@@ -406,12 +463,19 @@ static void resolved(struct fuji_http *h)
 /* ---- the request ---- */
 static int build_request(struct fuji_http_x *x)
 {
-	char head[FUJI_HTTP_URL_MAX + 400];
+	char head[FUJI_HTTP_URL_MAX + 400 + 2 * FH_VALID];
 	int with_body = x->body_len || !strcmp(x->method, "POST") || !strcmp(x->method, "PUT");
 	int n = rt_snprintf(head, sizeof head, "%s %s HTTP/1.1\r\nHost: %s\r\nUser-Agent: Riptide-FujiNet (Apple Lisa)\r\n"
 	                    "Accept: */*\r\nConnection: close\r\n", x->method, x->path, x->auth);
 	if (with_body && n > 0 && (u32)n < sizeof head)
 		n += rt_snprintf(head + n, sizeof head - (u32)n, "Content-Length: %lu\r\n", (unsigned long)x->body_len);
+	if (x->resuming && n > 0 && (u32)n < sizeof head) {     /* the rest, if it is still the same body */
+		/* If-Range takes a strong ETag only (RFC 9110, 13.1.5): a weak one is still compared in parse_head */
+		const char *v = x->etag[0] && rt_strncasecmp(x->etag, "W/", 2) ? x->etag : x->lastmod;
+		n += rt_snprintf(head + n, sizeof head - (u32)n, "Range: bytes=%lu-\r\n", (unsigned long)x->delivered);
+		if (v[0] && n > 0 && (u32)n < sizeof head)
+			n += rt_snprintf(head + n, sizeof head - (u32)n, "If-Range: %s\r\n", v);
+	}
 	if (n <= 0 || (u32)n + 2 >= sizeof head)
 		return -1;
 	memcpy(head + n, "\r\n", 2);
@@ -477,11 +541,73 @@ static void connected(struct fuji_http *h)
 /* ---- the answer ---- */
 static void start_redirect(struct fuji_http *h);
 
+/* "D-E/T" (after "bytes "): 0 if read whole */
+static int parse_range(const char *s, u32 *d, u32 *e, u32 *t)
+{
+	u32 *f[3] = { d, e, t };
+	int i;
+	for (i = 0; i < 3; i++) {
+		u32 v = 0;
+		if (!is_digit(*s))
+			return -1;
+		for (; is_digit(*s); s++) {
+			if (v > 0x7fffffffu / 10u)
+				return -1;
+			v = v * 10 + (u32)(*s - '0');
+		}
+		*f[i] = v;
+		if (i < 2 && *s++ != (i ? '/' : '-'))
+			return -1;
+	}
+	return *s ? -1 : 0;
+}
+
+/* A resume's answer (18 December 2026): taken only if it is the rest of the same body, a 206 whose Content-Range is
+   bytes <delivered>-<total-1>/<total> with a Content-Length to match, and the first answer's ETag (or, without one,
+   its Last-Modified, if the 206 says it). Anything else (a 200 with the whole body again: the Range ignored or the
+   If-Range not matched; a redirect; another range or length; another ETag) fails the request (NOCONN): never a
+   second copy of what the Lisa has, nor a piece of another file. have_len: -1 chunked. 0 to read on, 1 ended. */
+static int resume_head(struct fuji_http *h, int code, int have_len, u32 len, const char *etag, const char *lastmod,
+                       const char *range)
+{
+	struct fuji_http_x *x = h->x;
+	u32 d, e, t;
+	if (code != 206) {
+		char why[48];
+		rt_snprintf(why, sizeof why, "a resume was answered HTTP %d, not 206", code);
+		fail(h, why);
+		return 1;
+	}
+	if (!range || rt_strncasecmp(range, "bytes ", 6) || parse_range(range + 6, &d, &e, &t) < 0 || d != x->delivered ||
+	    t != x->total || e + 1 != t) {
+		fail(h, "a resume's Content-Range does not match");
+		return 1;
+	}
+	if (have_len <= 0 || len != t - d) {
+		fail(h, "a resume's Content-Length does not match");
+		return 1;
+	}
+	if (x->etag[0] && (!etag || strcmp(etag, x->etag))) {
+		fail(h, "a resume's ETag is not the first answer's");
+		return 1;
+	}
+	if (!x->etag[0] && x->lastmod[0] && lastmod && strcmp(lastmod, x->lastmod)) {
+		fail(h, "a resume's Last-Modified is not the first answer's");
+		return 1;
+	}
+	x->resuming = 0;
+	x->in_body = 1;
+	x->mode = BODY_LENGTH;
+	x->left = len;
+	return 0;
+}
+
 /* the head, whole: 0 to read on, 1 when the request has been dealt with (it ended, or went elsewhere) */
 static int parse_head(struct fuji_http *h)
 {
 	struct fuji_http_x *x = h->x;
 	char *p = (char *)x->head, *end = p + x->head_len, *line, *nl;
+	const char *etag = NULL, *lastmod = NULL, *range = NULL;
 	int chunked = 0, have_len = 0;
 	u32 len = 0;
 	x->location[0] = 0;
@@ -528,11 +654,19 @@ static int parse_head(struct fuji_http *h)
 					chunked = 1;
 		} else if (!rt_strcasecmp(line, "Location"))
 			rt_strlcpy(x->location, strlen(v) < sizeof x->location ? v : "", sizeof x->location);
+		else if (!rt_strcasecmp(line, "ETag"))
+			etag = v;
+		else if (!rt_strcasecmp(line, "Last-Modified"))
+			lastmod = v;
+		else if (!rt_strcasecmp(line, "Content-Range"))
+			range = v;
 	}
 	if (x->code >= 100 && x->code < 200) {      /* 100 Continue and its kin: the real head follows */
 		x->head_len = 0;
 		return 0;
 	}
+	if (x->resuming)
+		return resume_head(h, x->code, chunked ? -1 : have_len, len, etag, lastmod, range);
 	if (x->code == 301 || x->code == 302 || x->code == 303 || x->code == 307 || x->code == 308) {
 		start_redirect(h);
 		return 1;
@@ -558,6 +692,14 @@ static int parse_head(struct fuji_http *h)
 	x->in_body = 1;
 	x->mode = chunked ? BODY_CHUNKED : have_len ? BODY_LENGTH : BODY_CLOSE;
 	x->left = chunked ? 0 : len;
+	/* a GET's 200 with a Content-Length may be resumed if it is cut short, its validators kept to check the rest by */
+	if (!strcmp(x->method, "GET") && x->code == 200 && x->mode == BODY_LENGTH && (!etag || strlen(etag) < FH_VALID) &&
+	    (!lastmod || strlen(lastmod) < FH_VALID)) {
+		x->resumable = 1;
+		x->total = len;
+		rt_strlcpy(x->etag, etag ? etag : "", sizeof x->etag);
+		rt_strlcpy(x->lastmod, lastmod ? lastmod : "", sizeof x->lastmod);
+	}
 	x->ch_state = CH_SIZE;
 	x->ch_digits = 0;
 	return 0;
@@ -698,7 +840,7 @@ static void at_eof(struct fuji_http *h, int clean)
 	if (x->in_body && x->mode == BODY_CLOSE && clean)
 		finish(h, FUJI_ST_OK);
 	else
-		fail(h, clean ? "closed before the answer's end" : "closed without TLS's close_notify");
+		fail_or_resume(h, clean ? "closed before the answer's end" : "closed without TLS's close_notify");
 }
 
 /* a 3xx with a Location: https only, the new host checked, at most FH_REDIRECTS of them */
@@ -841,7 +983,7 @@ static void io_tls(struct fuji_http *h)
 			{
 				char why[40];
 				rt_snprintf(why, sizeof why, "TLS error %d", err);
-				fail(h, why);
+				fail_or_resume(h, why);
 			}
 			return;
 		}
@@ -972,14 +1114,23 @@ void fuji_http_poll_max(struct fuji_http *h, size_t max)
 		return;
 	x = h->x;
 	switch (h->state) {
-	case FH_FAIL:
-		fail(h, x->why ? x->why : "?");
+	case FH_FAIL:                               /* a resume's lookup or connection that failed: tried again */
+		fail_or_resume(h, x->why ? x->why : "?");
+		return;
+	case FH_WAIT:                               /* the pause before a resume: the same checks as the first request */
+		if (rt_now_ms() - x->mark < x->wait_ms)
+			return;
+		if (!allow_local && fujibus_host_is_local(x->auth)) {
+			fail(h, "a local or private address");
+			return;
+		}
+		resolve(h);
 		return;
 	case FH_NET:
 		if (have_servers())
 			resolve(h);
 		else if (rt_now_ms() - x->mark >= FH_LOOK_MS)
-			fail(h, "no name server (DHCP) in time");
+			fail_or_resume(h, "no name server (DHCP) in time");
 		return;
 	case FH_RESOLVE:
 		resolved(h);
@@ -1020,7 +1171,7 @@ void fuji_http_poll_max(struct fuji_http *h, size_t max)
 		}
 		x->free_mark = rt_now_ms();             /* not held back (give() also marks every delivery) */
 		if (rt_now_ms() - x->mark >= FH_IDLE_MS)
-			fail(h, "nothing sent or received for 30 s");
+			fail_or_resume(h, "nothing sent or received for 30 s");
 		return;
 	}
 }
