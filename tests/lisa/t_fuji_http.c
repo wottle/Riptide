@@ -323,6 +323,14 @@ static void run_tests(void)
 	r = fetch_window("http://peer.lisa.test:8080/huge-close", 32767, 2048, 0, 0);
 	check(r == FUJI_ST_OK && body_is(huge, sizeof huge) && !lim_over && win_most <= 32767,
 	      "http, 2 MiB to the close through a 32 KiB window: exact");
+	/* a reader that stops for good (a Lisa reset mid-download) does not hold the pool for ever (fix round 1): held
+	   with no room for the hold limit (3 minutes; 5 s here), the request ends NOCONN */
+	fuji_http_set_hold_limit(5000);
+	r = fetch_window("https://peer.lisa.test:8443/huge", 32767, 2048, 300000, 60000);
+	check(r == FUJI_ST_NOCONN && got_len < sizeof huge && !lim_over, "https, held with no room for the hold limit (5 s here): NOCONN");
+	r = fetch_window("http://peer.lisa.test:8080/huge", 32767, 2048, 300000, 60000);
+	check(r == FUJI_ST_NOCONN && got_len < sizeof huge && !lim_over, "http, held with no room for the hold limit (5 s here): NOCONN");
+	fuji_http_set_hold_limit(0);
 	r = fetch_window("https://peer.lisa.test:8443/close-abrupt", 4096, 64, 0, 0);
 	check(r == FUJI_ST_NOCONN && !lim_over, "https, a body to the close without close_notify, through a small window: NOCONN");
 	r = fetch_window("https://peer.lisa.test:8443/big", 1000, 8, 0, 0);

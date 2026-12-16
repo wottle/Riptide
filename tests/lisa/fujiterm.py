@@ -286,6 +286,58 @@ def n_stream(k):
     xfer(k, DEV_N, 0x43)
 
 
+def n_slow(k):
+    """https://peer/slow (50,000 bytes, a 4.5 s pause after 40,000) read as LisaChat reads (AICHAT-BOARD.TEXT,
+    PollStatus): STATUS, READ what is waiting, and "0 waiting, connected, status 1" means ask again. A STATUS held
+    for bytes is answered within 3 s (the Lisa waits 5), and the card asks for no hurried turns meanwhile."""
+    k.room = SB
+    pk = xfer(k, DEV_N, 0x4F, 2, bytes([4, 0]), b'N1:https://peer.lisa.test:8443/slow\0', secs=30)
+    check(pk is not None and pk[1] == 6, 'N: OPEN of https://peer/slow is ACKed')
+    got, empty, waits, hurried_in_wait, statuses = bytearray(), 0, [], [], 0
+    t0 = time.time()
+    while time.time() - t0 < 30:
+        k.rx = b''
+        k.tx += frame(DEV_N, 0x53)
+        ts, pk, flags = time.time(), None, []
+        while time.time() - ts < 5:                 # the Lisa's wait for a reply
+            if not k.turn():
+                raise RuntimeError('the card has gone')
+            if time.time() - ts > 0.5:
+                flags.append(bool(k.cflags & cardterm.C_MORE))
+            pk, rest = unframe(k.rx)
+            if pk is not None:
+                k.rx = rest
+                break
+            k.idle()
+        statuses += 1
+        if pk is None:
+            check(False, 'N: a STATUS during the pause answered within 5 s')
+            return
+        wait = pk[6] | pk[7] << 8
+        if wait == 0 and pk[9] == 1 and pk[8] == 1:
+            empty += 1
+            waits.append(time.time() - ts)
+            hurried_in_wait += flags
+            continue
+        if wait == 0:
+            break
+        while wait:
+            want = min(wait, 256)
+            r = xfer(k, DEV_N, 0x52, 2, bytes([want & 255, want >> 8]), secs=5)
+            if r is None or r[1] != 6:
+                check(False, 'N: READ at byte %d' % len(got))
+                return
+            got += r[6:]
+            wait -= want
+    check(pk is not None and pk[9] == 136 and bytes(got) == HUGE[:50000],
+          'N: /slow arrived whole and byte-exact (%d bytes, %d STATUSes), then 136' % (len(got), statuses))
+    check(empty >= 1 and all(2.5 <= w <= 4.0 for w in waits),
+          'N: during the pause STATUS said "0 waiting, connected, 1" after about 3 s (%s)' % ['%.2f' % w for w in waits])
+    check(len(hurried_in_wait) >= 10 and not any(hurried_in_wait),
+          'N: waiting for a slow server with the window empty: no hurried turns (%d of %d)' % (sum(hurried_in_wait), len(hurried_in_wait)))
+    xfer(k, DEV_N, 0x43)
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('card')
@@ -317,6 +369,7 @@ def main():
         k.room = SB
         # ---- an N: answer far bigger than the card's window (16 December 2026), read as Lisa Store reads it ----
         n_stream(k)
+        n_slow(k)
         # ---- no room for an answer (the final review, 16 December 2026): it waits, and the card asks for no
         # hurried turns meanwhile; it hurries only while it can make progress ----
         k.room = 0

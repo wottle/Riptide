@@ -34,6 +34,7 @@ extern const uint32_t fuji_build_time;
 #define FH_LOOK_MS    10000
 #define FH_CONN_MS    10000                     /* for each address */
 #define FH_IDLE_MS    30000                     /* nothing sent or received for so long: the request fails */
+#define FH_HOLD_MS    180000                    /* the body held back for room so long (nobody reads): it fails */
 #define FH_HEAD_MAX   4096
 #define FH_RX         2048
 
@@ -73,6 +74,7 @@ struct fuji_http_x {
 	u32 head_len;
 	size_t budget;                              /* body bytes on_body may still be given in this poll */
 	u8 held;                                    /* this poll stopped at the budget: the body waits for room */
+	u32 free_mark;                              /* rt_now_ms() at the last poll that was not held back */
 	u32 rx_at, rx_n;                            /* plain http: bytes received and not yet fed (rx[rx_at..]) */
 	char location[FUJI_HTTP_URL_MAX];
 	u8 head[FH_HEAD_MAX];
@@ -81,9 +83,11 @@ struct fuji_http_x {
 
 static struct rt_sockctx ctx;
 static int ctx_ok, allow_local;
+static u32 hold_limit = FH_HOLD_MS;
 static u32 host_time, host_time_at;
 
 void fuji_http_allow_local(int on) { allow_local = on != 0; }
+void fuji_http_set_hold_limit(uint32_t ms) { hold_limit = ms ? ms : FH_HOLD_MS; }
 void fuji_http_set_time(uint32_t unix_seconds)
 {
 	host_time = unix_seconds;
@@ -422,6 +426,8 @@ static void connected(struct fuji_http *h)
 	struct fuji_http_x *x = h->x;
 	x->in_body = 0;
 	x->head_len = 0;
+	x->rx_at = x->rx_n = 0;                     /* nothing left over from an earlier connection (a redirect) */
+	x->free_mark = rt_now_ms();
 	if (build_request(x) < 0 || (x->https && tls_start(x) < 0)) {
 		fail_later(h);
 		return;
@@ -946,9 +952,16 @@ void fuji_http_poll_max(struct fuji_http *h, size_t max)
 			io_plain(h);
 		if (h->state != FH_IO || h->x != x)
 			return;
-		if (x->held)                            /* waiting for room, not for the server: not idle */
+		if (x->held) {                          /* waiting for room, not for the server: not idle, */
 			x->mark = rt_now_ms();
-		else if (rt_now_ms() - x->mark >= FH_IDLE_MS)
+			if (rt_now_ms() - x->free_mark >= hold_limit) {     /* but nobody has read for minutes */
+				rt_log(RT_LOG_INFO, "fuji_http: the body was not read for %u s: the request ends", (unsigned)(hold_limit / 1000u));
+				finish(h, FUJI_ST_NOCONN);
+			}
+			return;
+		}
+		x->free_mark = rt_now_ms();
+		if (rt_now_ms() - x->mark >= FH_IDLE_MS)
 			finish(h, FUJI_ST_NOCONN);
 		return;
 	}

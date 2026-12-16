@@ -1316,7 +1316,8 @@ static void handle(fujibus_t *fb, const uint8_t *pkt, size_t n)
       }
       if (fb->n_busy && fb->data_len == fb->pos)
       {
-        fb->status_held = 1; /* "0 waiting" would read as the end: answered when bytes (or the end) come */
+        fb->status_held = 1; /* "0 waiting" would read as the end: answered when bytes (or the end) come, */
+        fb->held_at = fb->now_ms; /* or after FUJI_STATUS_HOLD_MS (fujibus_poll) */
         return;
       }
       send_status(fb);
@@ -1416,6 +1417,16 @@ static void handle(fujibus_t *fb, const uint8_t *pkt, size_t n)
 }
 
 /* ---- public -------------------------------------------------------------- */
+
+void fujibus_poll(fujibus_t *fb, uint32_t now_ms)
+{
+  fb->now_ms = now_ms;
+  if (fb->status_held && now_ms - fb->held_at >= FUJI_STATUS_HOLD_MS)
+  {
+    fb->status_held = 0;
+    send_status(fb); /* 0 waiting, connected, status 1: "ask again" */
+  }
+}
 
 void fujibus_init(fujibus_t *fb, const fujibus_host_t *host, void *ctx)
 {

@@ -23,7 +23,9 @@
  * that fits the window looks exactly as before.  After that the Lisa reads while the rest arrives:
  * STATUS says what is in the window now, with byte 2 ("connected") 1 while more may come; a STATUS that
  * would say "0 waiting" while more may come is held until bytes (or the end) arrive, because Lisa
- * Store (and FujiNet programs like it) take "0 waiting" as the end.  The end (136) comes only once the
+ * Store (and FujiNet programs like it) take "0 waiting" as the end; but no longer than FUJI_STATUS_HOLD_MS (a
+ * host that calls fujibus_poll): then it says "0 waiting, connected, status 1", which a streaming client
+ * (LisaChat) takes as "poll again", before its own 5 s wait for the reply runs out.  The end (136) comes only once the
  * request has finished and the window is drained; a failure mid-stream drops what is in the window
  * and STATUS says 207.  A host without http_cancel is given the window and no more (207 beyond it).
  *
@@ -114,6 +116,8 @@ typedef struct
 /* most bytes of an N: answer held at once (16 December 2026).  The card's pool is shared with its TCP stack and
  * TLS; and STATUS's count stays below 32768 for programs that read it as a 16-bit integer. */
 #define FUJI_N_WINDOW 32767
+/* longest a STATUS is held for bytes (fix round 1): below the 5 s the Lisa programs wait for a reply */
+#define FUJI_STATUS_HOLD_MS 3000
 
 #define FUJI_MOUNT_STARTED 0
 #define FUJI_MOUNT_DISK_PRESENT 1
@@ -160,6 +164,7 @@ struct fujibus
   size_t data_len, pos, data_cap;
   int n_busy; /* an N: request is in flight: the host still owes fujibus_http_done (16 December 2026) */
   int status_held; /* a STATUS that would have said "0 waiting" while more may come: answered when bytes come */
+  uint32_t now_ms, held_at; /* the host's clock at its last fujibus_poll; when the STATUS was held */
   int post_bad; /* a POST/PUT body outgrew FUJI_N_MAX or memory: the request answers 207 unsent */
   int acc_bad; /* the answer outgrew the window (a host that ignored the room) or memory: it ends 207 */
   int status;
@@ -212,6 +217,10 @@ size_t fujibus_http_room(const fujibus_t *fb);
  * fujibus_http_body(), so data is normally NULL; a host that has the whole body in hand may still
  * pass it here (it is then used instead of any pieces). */
 void fujibus_http_done(fujibus_t *fb, int status, const uint8_t *data, size_t len);
+
+/* The host's clock, in milliseconds (any origin, wrapping): call it every turn.  A held STATUS is answered
+ * once it has waited FUJI_STATUS_HOLD_MS.  A host that never calls it holds a STATUS until bytes or the end. */
+void fujibus_poll(fujibus_t *fb, uint32_t now_ms);
 
 /* 1 if a URL authority (host[:port], maybe with userinfo) is one the host should not fetch for the Lisa. */
 int fujibus_host_is_local(const char *authority);

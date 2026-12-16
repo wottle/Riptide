@@ -238,6 +238,31 @@ int main(void)
   closeu(&fb); m = reply(&fb); assert(m == 6 && pk[0] == 0x71 && pk[1] == 6 && cancels == 1);
   fujibus_http_body(&fb, ans, 10); assert(reply(&fb) == 0);
 
+  /* a held STATUS is answered after FUJI_STATUS_HOLD_MS at most (fix round 1): "0 waiting, connected, status 1",
+   * which a streaming client (LisaChat) takes as "poll again"; bytes that come sooner are answered at once */
+  {
+    uint32_t t = 1000000u;
+    cancels = 0; fed = 0; fujibus_poll(&fb, t); open_get(&fb, "N1:HTTPS://example.com/pause");
+    host_feed(&fb, ans, sizeof ans, FUJI_N_WINDOW); reply(&fb);
+    status(&fb); reply(&fb);
+    for (i = 0; i < FUJI_N_WINDOW / 256; i++) { readn(&fb, 256); reply(&fb); }
+    readn(&fb, FUJI_N_WINDOW % 256); reply(&fb);
+    status(&fb); assert(reply(&fb) == 0);                       /* held */
+    t += 1000; fujibus_poll(&fb, t); assert(reply(&fb) == 0);   /* still held at 1 s */
+    fujibus_http_body(&fb, ans, 10); m = reply(&fb);            /* bytes: answered at once */
+    assert(m == 10 && waiting_of() == 10 && pk[8] == 1 && pk[9] == 1);
+    readn(&fb, 10); reply(&fb);
+    t += 50; fujibus_poll(&fb, t);
+    status(&fb); assert(reply(&fb) == 0);                       /* held again, from now */
+    t += FUJI_STATUS_HOLD_MS - 1; fujibus_poll(&fb, t); assert(reply(&fb) == 0);
+    t += 1; fujibus_poll(&fb, t); m = reply(&fb);              /* the limit: 0 waiting, connected, status 1 */
+    assert(m == 10 && pk[1] == 6 && waiting_of() == 0 && pk[8] == 1 && pk[9] == 1);
+    t += 10000; fujibus_poll(&fb, t); assert(reply(&fb) == 0);  /* answered once */
+    status(&fb); assert(reply(&fb) == 0);                       /* the client polls again: held again */
+    fujibus_http_done(&fb, FUJI_ST_OK, NULL, 0); m = reply(&fb); assert(m == 10 && waiting_of() == 0 && pk[9] == 136);
+    closeu(&fb); reply(&fb); assert(cancels == 0);
+  }
+
   /* OPEN mid-stream: the old request is cancelled before the new one starts */
   cancels = 0; started = 0; fed = 0; open_get(&fb, "N1:HTTPS://example.com/one");
   host_feed(&fb, ans, sizeof ans, FUJI_N_WINDOW); reply(&fb);

@@ -20,6 +20,7 @@
 #                      /huge-chunked     the same, chunked in pieces of up to 64 KiB
 #                      /huge-close       the same, to the connection's close (close_notify over TLS)
 #                      /bundle           HUGE's first 600,000 bytes, with Content-Length (an install bundle's size)
+#                      /slow             HUGE's first 50,000 bytes, with Content-Length: 40,000, a 4.5 s pause, the rest
 #                      /echo             (POST) the body back
 #                      /missing          404, with a body the client must not hand on
 #                      /redirect         302 to https://peer.lisa.test:8443/hello
@@ -36,6 +37,7 @@ import ssl
 import socket
 import sys
 import threading
+import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import testpeer    # noqa: E402
@@ -79,6 +81,12 @@ def answer(c, method, path, body):
             c.sendall(DC42)
         except OSError:
             pass
+    elif path == '/slow':
+        c.settimeout(120)
+        send_head(c, 200, 'OK', [('Content-Length', '50000'), ('Connection', 'close')])
+        c.sendall(HUGE[:40000])
+        time.sleep(4.5)
+        c.sendall(HUGE[40000:50000])
     elif path == '/bundle':
         c.settimeout(120)
         send_head(c, 200, 'OK', [('Content-Length', '600000'), ('Connection', 'close')])

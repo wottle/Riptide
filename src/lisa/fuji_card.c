@@ -48,6 +48,7 @@ static int disk_in;                    /* the last STATUS answer */
 static int stuck;                      /* an op was sent and never acknowledged */
 static int dead;                       /* the host switched the FujiNet off (or the block went) mid-wait */
 static unsigned last_room;             /* the last turn's to_lisa_room: the host's ring has room to spare when full */
+static size_t moved;                   /* body bytes the HTTP client gave in this turn's poll */
 
 static struct lisacard_serial *cur(void)
 {
@@ -147,6 +148,7 @@ static int media_op(unsigned op, uint32_t total, const void *data, unsigned len,
 /* ---- the responder's host ---- */
 static void on_body(void *ctx, const uint8_t *p, size_t n)
 {
+	moved += n;
 	fujibus_http_body(&fb, p, n);
 }
 static void on_done(void *ctx, int status)
@@ -247,6 +249,7 @@ static void drop(void)
 	dead = 0;
 	stash_head = stash_len = 0;
 	last_room = 0;
+	moved = 0;
 	began = 0;
 	stuck = 0;
 }
@@ -284,7 +287,9 @@ void fuji_card_turn(struct lisacard_serial *s)
 		drop();
 		return;
 	}
+	moved = 0;
 	fuji_http_poll_max(&http, fujibus_http_room(&fb));   /* no more of an N: answer than its window can take */
+	fujibus_poll(&fb, (uint32_t)(port_micros() / 1000u)); /* a STATUS held for bytes is answered after 3 s at most */
 	if (host_time)
 		fuji_http_set_time(host_time);
 	s = cur();
@@ -308,10 +313,11 @@ void fuji_card_turn(struct lisacard_serial *s)
 
 /* a turn soon helps only if it can make progress: bytes for the Lisa wait for a turn at once only while the host
    gave a whole turn's room (less means its ring is nearly full and drains at 9600 baud; none, that it takes
-   nothing: the usual turns are enough); the HTTP request only while the N: window has room (full, it waits for
-   the Lisa's READs, which come as stash bytes) */
+   nothing: the usual turns are enough); the HTTP request only while its body is coming (the last poll gave
+   bytes), not while it waits for a name, a connection or a slow server, nor while the N: window is full (the
+   Lisa's READs come as stash bytes) */
 int fuji_card_busy(void)
 {
-	return active && !dead && ((fuji_http_busy(&http) && fujibus_http_room(&fb) > 0) || stash_len ||
+	return active && !dead && ((moved && fuji_http_busy(&http)) || stash_len ||
 	                           (fb.tx_count && last_room == LISACARD_SB_DATA));
 }

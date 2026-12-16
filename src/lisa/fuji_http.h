@@ -58,7 +58,8 @@ void fuji_http_poll(struct fuji_http *h);
    this call. What it cannot take stays with the connection: over TLS in BearSSL's record buffer (not
    acknowledged), over plain TCP in the socket (no more is received than the limit, besides a receive
    buffer's leftovers of the head or a chunk's framing), so the TCP window closes and the server waits.
-   While the body is held back like this the idle limit does not run. fuji_http_poll(h) is
+   While the body is held back like this the idle limit does not run; held back for 3 minutes on end (no
+   room in any poll), the request ends NOCONN. fuji_http_poll(h) is
    fuji_http_poll_max(h, (size_t)-1). */
 void fuji_http_poll_max(struct fuji_http *h, size_t max);
 /* 1 while a request runs (until its on_done has been called). */
@@ -67,6 +68,9 @@ int  fuji_http_busy(const struct fuji_http *h);
 void fuji_http_cancel(struct fuji_http *h);
 /* The time (Unix seconds, UTC) for certificate checks while Riptide's own clock is not set; 0 forgets it. */
 void fuji_http_set_time(uint32_t unix_seconds);
+/* Tests only: how long the body may be held back for room before the request ends NOCONN (fix round 1: a Lisa
+   that stops reading and never closes must not keep the pool's memory for ever); 0 = the usual 3 minutes. */
+void fuji_http_set_hold_limit(uint32_t ms);
 /* Tests only: let requests reach local and private addresses (off unless called). */
 void fuji_http_allow_local(int on);
 
