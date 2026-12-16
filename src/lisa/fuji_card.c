@@ -277,6 +277,7 @@ void fuji_card_turn(struct lisacard_serial *s)
 	}
 	take_in(s);
 	s->to_lisa_len = 0;
+	fujibus_poll(&fb, (uint32_t)(port_micros() / 1000u));  /* this turn's time, before a STATUS may be held */
 	while (stash_len && !dead) {               /* a media op may take turns and add to the stash */
 		uint8_t b = stash[stash_head];
 		stash_head = (stash_head + 1) % STASH_MAX;

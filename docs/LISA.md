@@ -229,8 +229,9 @@ answers of any size go through:
   fujibus_http_room(&fb))`, so `on_body` is given no more than the window has room for. What it
   cannot take stays with the connection (over TLS unacknowledged in BearSSL's buffer, over plain
   TCP in the socket), the TCP window closes and the server waits; time held back like this does not
-  count toward the client's 30 s idle limit, but 3 minutes held back with nobody reading (a Lisa
-  reset in the middle of a download) end the request (207). Memory, whatever the answer's size: the
+  count toward the client's 30 s idle limit, but 3 minutes held back with nothing
+  delivered at all (nobody reads: a Lisa reset in the middle of a download) end the request (207);
+  a slow reader that keeps reading is never cut off, however long the download. Memory, whatever the answer's size: the
   window (grown as needed, 32 KiB at most), the client's 8 KiB, BearSSL's 40 KiB, and the socket's
   TCP receive queue, which fills while the window is full: 64 KiB by default (`SO_RCVBUF`), more if
   Riptide's auto-tuning has raised it toward `net.inet.tcp.rmem_max` (256 KiB). About 145 KiB per
@@ -362,7 +363,9 @@ fetches 600,000 bytes over https through the block, read at about 40 KB/s, byte-
 hurried turns while the window is full and the Lisa is not reading, and a CLOSE half way; and
 (fix round 1) `/slow`, which pauses 4.5 s in the middle, read as LisaChat reads: the held STATUS
 answered after 3.0 s with "0 waiting, connected, 1", no hurried turns during the wait, byte-exact.
-`t_fuji_http.c` also checks the hold limit (5 s in the test): held that long, https and http end NOCONN.
+`t_fuji_http.c` also checks the hold limit (5 s in the test): held that long with nothing read, https
+and http end NOCONN; and (fix round 2) a slow steady reader, 600,000 bytes over 12 s past a 2 s limit,
+completes byte-exact.
 
 With Aurora68 (its docs/28-lisa.md, section 61): `tools/lisa/fujinet-check.sh` in its PC emulator, the
 card as a process on a TAP, LisaFuji's three tests passed and Lisa Store listed 14 programs from

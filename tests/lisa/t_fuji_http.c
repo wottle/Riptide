@@ -330,6 +330,15 @@ static void run_tests(void)
 	check(r == FUJI_ST_NOCONN && got_len < sizeof huge && !lim_over, "https, held with no room for the hold limit (5 s here): NOCONN");
 	r = fetch_window("http://peer.lisa.test:8080/huge", 32767, 2048, 300000, 60000);
 	check(r == FUJI_ST_NOCONN && got_len < sizeof huge && !lim_over, "http, held with no room for the hold limit (5 s here): NOCONN");
+	/* but a slow reader that keeps reading is never cut off (fix round 2): the window is full nearly every poll, yet
+	   each READ's room is delivered; 600,000 bytes at 50 bytes a ms (12 s) past a 2 s hold limit, exact */
+	fuji_http_set_hold_limit(2000);
+	r = fetch_window("https://peer.lisa.test:8443/bundle", 32767, 50, 0, 0);
+	check(r == FUJI_ST_OK && body_is(huge, 600000) && !lim_over,
+	      "https, a slow steady reader (12 s) past a 2 s hold limit: OK, exact");
+	r = fetch_window("http://peer.lisa.test:8080/bundle", 32767, 50, 0, 0);
+	check(r == FUJI_ST_OK && body_is(huge, 600000) && !lim_over,
+	      "http, a slow steady reader (12 s) past a 2 s hold limit: OK, exact");
 	fuji_http_set_hold_limit(0);
 	r = fetch_window("https://peer.lisa.test:8443/close-abrupt", 4096, 64, 0, 0);
 	check(r == FUJI_ST_NOCONN && !lim_over, "https, a body to the close without close_notify, through a small window: NOCONN");

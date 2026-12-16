@@ -58,8 +58,8 @@ void fuji_http_poll(struct fuji_http *h);
    this call. What it cannot take stays with the connection: over TLS in BearSSL's record buffer (not
    acknowledged), over plain TCP in the socket (no more is received than the limit, besides a receive
    buffer's leftovers of the head or a chunk's framing), so the TCP window closes and the server waits.
-   While the body is held back like this the idle limit does not run; held back for 3 minutes on end (no
-   room in any poll), the request ends NOCONN. fuji_http_poll(h) is
+   While the body is held back like this the idle limit does not run; held back for 3 minutes with nothing
+   delivered (no room in any poll: nobody reads), the request ends NOCONN. fuji_http_poll(h) is
    fuji_http_poll_max(h, (size_t)-1). */
 void fuji_http_poll_max(struct fuji_http *h, size_t max);
 /* 1 while a request runs (until its on_done has been called). */

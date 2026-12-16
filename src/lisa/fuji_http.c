@@ -74,7 +74,7 @@ struct fuji_http_x {
 	u32 head_len;
 	size_t budget;                              /* body bytes on_body may still be given in this poll */
 	u8 held;                                    /* this poll stopped at the budget: the body waits for room */
-	u32 free_mark;                              /* rt_now_ms() at the last poll that was not held back */
+	u32 free_mark;                              /* rt_now_ms() at the last body delivery or poll not held back */
 	u32 rx_at, rx_n;                            /* plain http: bytes received and not yet fed (rx[rx_at..]) */
 	char location[FUJI_HTTP_URL_MAX];
 	u8 head[FH_HEAD_MAX];
@@ -523,6 +523,8 @@ static int parse_head(struct fuji_http *h)
 static int give(struct fuji_http *h, const u8 *p, u32 n)
 {
 	u32 g = h->gen;
+	if (n)
+		h->x->free_mark = rt_now_ms();          /* the body moves: the reader is reading (the hold limit) */
 	if (n && h->on_body)
 		h->on_body(h->ctx, p, n);
 	return h->gen != g;
@@ -954,13 +956,13 @@ void fuji_http_poll_max(struct fuji_http *h, size_t max)
 			return;
 		if (x->held) {                          /* waiting for room, not for the server: not idle, */
 			x->mark = rt_now_ms();
-			if (rt_now_ms() - x->free_mark >= hold_limit) {     /* but nobody has read for minutes */
+			if (rt_now_ms() - x->free_mark >= hold_limit) {     /* but nothing delivered for minutes: nobody reads */
 				rt_log(RT_LOG_INFO, "fuji_http: the body was not read for %u s: the request ends", (unsigned)(hold_limit / 1000u));
 				finish(h, FUJI_ST_NOCONN);
 			}
 			return;
 		}
-		x->free_mark = rt_now_ms();
+		x->free_mark = rt_now_ms();             /* not held back (give() also marks every delivery) */
 		if (rt_now_ms() - x->mark >= FH_IDLE_MS)
 			finish(h, FUJI_ST_NOCONN);
 		return;
