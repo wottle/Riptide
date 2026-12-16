@@ -42,6 +42,7 @@ static int began;                      /* the host was told BEGIN and not yet EN
 static int disk_in;                    /* the last STATUS answer */
 static int stuck;                      /* an op was sent and never acknowledged */
 static int dead;                       /* the host switched the FujiNet off (or the block went) mid-wait */
+static unsigned last_room;             /* the last turn's to_lisa_room: the host's ring has room to spare when full */
 
 static struct lisacard_serial *cur(void)
 {
@@ -236,6 +237,7 @@ static void drop(void)
 	active = 0;
 	dead = 0;
 	stash_head = stash_len = 0;
+	last_room = 0;
 	began = 0;
 	stuck = 0;
 }
@@ -285,6 +287,7 @@ void fuji_card_turn(struct lisacard_serial *s)
 	room = rt_ntohs(s->to_lisa_room);
 	if (room > LISACARD_SB_DATA)
 		room = LISACARD_SB_DATA;
+	last_room = room;
 	for (n = 0; n < room; n++) {
 		int c = fujibus_tx_pop(&fb);
 		if (c < 0)
@@ -294,7 +297,10 @@ void fuji_card_turn(struct lisacard_serial *s)
 	s->to_lisa_len = rt_htons((u16)n);
 }
 
+/* a turn soon helps only if it can make progress: bytes for the Lisa wait for a turn at once only while the host
+   gave a whole turn's room (less means its ring is nearly full and drains at 9600 baud; none, that it takes
+   nothing: the usual turns are enough) */
 int fuji_card_busy(void)
 {
-	return active && !dead && (fuji_http_busy(&http) || fb.tx_count || stash_len);
+	return active && !dead && (fuji_http_busy(&http) || stash_len || (fb.tx_count && last_room == LISACARD_SB_DATA));
 }

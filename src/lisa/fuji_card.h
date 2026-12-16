@@ -18,6 +18,7 @@
    so that the download is read no faster than the host takes it; the Lisa's bytes that arrive in those
    turns are kept and fed in afterwards. */
 void fuji_card_turn(struct lisacard_serial *s);
-/* 1 while a request runs or replies wait for the Lisa: the card wants turns soon. */
+/* 1 while a request runs, or replies wait for the Lisa and the host gave a whole turn's room: the card wants
+   turns soon. */
 int fuji_card_busy(void);
 #endif

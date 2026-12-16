@@ -152,6 +152,7 @@ class Card:
                 except OSError:
                     pass
             at += 2 + ((n + 1) & ~1)
+        self.cflags = cflags
         self.raw = bool(cflags & C_RAW)
         self.more = bool(cflags & C_MORE) or bool(self.rxq) or bool(self.keys)
         return True

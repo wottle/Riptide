@@ -241,6 +241,25 @@ def main():
         check(k.max_turn <= 3 and k.max_turn > 0, 'never more than to_lisa_room (3) bytes a turn (most %d)' % k.max_turn)
         xfer(k, DEV_N, 0x43)
         k.room = SB
+        # ---- no room for an answer (the final review, 16 December 2026): it waits, and the card asks for no
+        # hurried turns meanwhile; it hurries only while it can make progress ----
+        k.room = 0
+        k.rx = b''
+        k.tx = frame(DEV_M, 0x53)
+        k.pump(5, lambda: not k.tx)
+        hurried = []
+        end = time.time() + 0.5
+        while time.time() < end:
+            if not k.turn():
+                raise RuntimeError('the card has gone')
+            hurried.append(bool(k.cflags & cardterm.C_MORE))
+            k.idle()
+        check(len(hurried) >= 10 and not any(hurried[-10:]),
+              'no room: the answer waits without hurried turns (%d of %d turns hurried)' % (sum(hurried), len(hurried)))
+        k.room = SB
+        k.pump(5, lambda: unframe(k.rx)[0] is not None)
+        pk, k.rx = unframe(k.rx)
+        check(pk is not None and pk[1] == 6, 'no room: the answer comes once there is room')
         # ---- more bytes than the card can hold while it waits for an ack: none lost ----
         k.ack_delay = 20
         k.rx = b''
