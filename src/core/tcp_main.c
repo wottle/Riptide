@@ -997,8 +997,11 @@ static void tcp_v4_close(struct rt_socket *so)
 	if (data_was_unread) {
 		/* RFC 2525 2.17: data was lost, send RST */
 		rt_tcpstat.TCPAbortOnClose++;
-		tcp_set_state(tp, RT_TCPS_CLOSED);
+		/* the RST first: going to CLOSED drops an autobound local
+		 * port, and the reset would leave from port 0 (as in
+		 * tcp_abort_conn()) */
 		tcp_send_active_reset(tp);
+		tcp_set_state(tp, RT_TCPS_CLOSED);
 	} else if (linger0) {
 		rt_tcpstat.TCPAbortOnLinger++;
 		tcp_abort_conn(tp);
@@ -1017,8 +1020,8 @@ adjudge_to_death:
 			goto out;
 		}
 		if (tcp_orphan_count > (u32)sysctl_tcp_max_orphans) {
-			tcp_set_state(tp, RT_TCPS_CLOSED);
 			tcp_send_active_reset(tp);
+			tcp_set_state(tp, RT_TCPS_CLOSED);
 		}
 	}
 	if (tp->state == RT_TCPS_CLOSED)

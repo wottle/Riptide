@@ -15,7 +15,9 @@
  *     challenge ACK and leaves the connection attempt alone; the exact
  *     one ends it (RFC 9293 3.10.7.4; Linux a28c4fcbf774);
  *   - the timestamp offset differs per connection, not per host pair
- *     (Linux 165573e41f2f).
+ *     (Linux 165573e41f2f);
+ *   - closing a socket with unread received data sends a RST from the
+ *     connection's own port (not port 0) at SND.NXT (RFC 2525 2.17).
  * SPDX-License-Identifier: GPL-2.0-only
  */
 #include "t_tcp_common.h"
@@ -424,6 +426,40 @@ static void test_ts_offset(void)
 	CHECK(a != b);
 }
 
+static void test_close_unread_rst(void)
+{
+	struct seg syn, s, rst;
+	struct tcp_sock *tp;
+	u32 snd_nxt;
+	int fd, nrst = 0;
+
+	fd = open_conn(9106, 0, &syn);
+	tp = lookup(syn.sport, 9106);
+	CHECK(tp != NULL);
+	if (!tp)
+		return;
+	/* data from the peer that the application never reads */
+	inject(9106, syn.sport, F_ACK | F_PSH, PEER_ISN + 1, syn.seq + 1, 100, 0, 0, 0);
+	advance(1);
+	drain();
+	CHECK(tp->rcvq_bytes == 100);
+	snd_nxt = tp->snd_nxt;
+	rt_api_close(&ctx, fd);
+	advance(1);
+	memset(&rst, 0, sizeof(rst));
+	while (take(&s))
+		if (s.flags & F_RST) {
+			rst = s;
+			nrst++;
+		}
+	CHECKV(nrst == 1, "RSTs sent %d", nrst);
+	CHECKV(rst.sport == syn.sport, "RST source port %u, connection's %u", rst.sport, syn.sport);
+	CHECKV(rst.dport == 9106, "RST destination port %u", rst.dport);
+	CHECKV(rst.seq == snd_nxt, "RST seq %u, SND.NXT %u", rst.seq, snd_nxt);
+	CHECK(lookup(syn.sport, 9106) == NULL);
+	drain();
+}
+
 int main(void)
 {
 	setvbuf(stdout, NULL, _IOLBF, 0);
@@ -449,6 +485,7 @@ int main(void)
 	test_old_ack_ts_recent();
 	test_synrecv_rst();
 	test_ts_offset();
+	test_close_unread_rst();
 
 	printf("%d checks, %d failures\n", checks, failures);
 	return failures ? 1 : 0;
