@@ -19,6 +19,7 @@
 #                      /huge             2 MiB (HUGE), with Content-Length; its reader may pause for a minute
 #                      /huge-chunked     the same, chunked in pieces of up to 64 KiB
 #                      /huge-close       the same, to the connection's close (close_notify over TLS)
+#                      /bundle           HUGE's first 600,000 bytes, with Content-Length (an install bundle's size)
 #                      /echo             (POST) the body back
 #                      /missing          404, with a body the client must not hand on
 #                      /redirect         302 to https://peer.lisa.test:8443/hello
@@ -78,6 +79,10 @@ def answer(c, method, path, body):
             c.sendall(DC42)
         except OSError:
             pass
+    elif path == '/bundle':
+        c.settimeout(120)
+        send_head(c, 200, 'OK', [('Content-Length', '600000'), ('Connection', 'close')])
+        c.sendall(HUGE[:600000])
     elif path in ('/huge', '/huge-chunked', '/huge-close'):
         c.settimeout(120)                              # the client may stop reading for a while (its window full)
         if path == '/huge':

@@ -212,6 +212,80 @@ def xfer(k, dev, cmd, desc=0, params=b'', payload=b'', secs=20):
     return got[0] if got else None
 
 
+HUGE = bytes((i * 131 + (i >> 11)) & 255 for i in range(600000))
+
+
+def n_stream(k):
+    """https://peer/bundle (600,000 bytes) over N: through the block: OPEN, STATUS, READs of 256 until what STATUS
+    said is read, STATUS again, until it says 0 waiting (LSTORE-FETCH.TEXT's FtStep). The kernel reads at about
+    40 KB/s (a fast Lisa) and stops for a second with the card's window full: no hurried turns meanwhile."""
+    k.room = SB
+    pk = xfer(k, DEV_N, 0x4F, 2, bytes([4, 0]), b'N1:https://peer.lisa.test:8443/bundle\0', secs=30)
+    check(pk is not None and pk[1] == 6, 'N: OPEN of https://peer/bundle (600,000 bytes) is ACKed')
+    pk = xfer(k, DEV_N, 0x53, secs=5)
+    first = pk
+    check(pk is not None and pk[1] == 6 and pk[9] == 1 and pk[8] == 1 and 0 < (pk[6] | pk[7] << 8) <= 32767,
+          'N: first STATUS: status 1, connected, %s waiting (at most the window)' % (None if pk is None else pk[6] | pk[7] << 8))
+    if first is None or first[9] != 1:
+        return
+    hurried = []
+    end = time.time() + 1.0
+    while time.time() < end:
+        if not k.turn():
+            raise RuntimeError('the card has gone')
+        hurried.append(bool(k.cflags & cardterm.C_MORE))
+        k.idle()
+    check(len(hurried) >= 10 and not any(hurried[-10:]),
+          'window full, the Lisa not reading: no hurried turns (%d of %d turns hurried)' % (sum(hurried), len(hurried)))
+    got, wait, statuses, ends, conn_ok, slow = bytearray(), first[6] | first[7] << 8, 1, 0, True, 0
+    t0 = time.time()
+    while True:
+        while wait:
+            want = min(wait, 256)
+            pk = xfer(k, DEV_N, 0x52, 2, bytes([want & 255, want >> 8]), secs=5)
+            if pk is None or pk[1] != 6 or len(pk) != 6 + want:
+                check(False, 'N: READ %d at byte %d' % (want, len(got)))
+                return
+            got += pk[6:]
+            wait -= want
+            ahead = len(got) / 40000.0 - (time.time() - t0)
+            if ahead > 0:
+                time.sleep(ahead)
+        ts = time.time()
+        pk = xfer(k, DEV_N, 0x53, secs=5)              # Lisa Store waits 5 s for a STATUS reply
+        slow = max(slow, time.time() - ts)
+        statuses += 1
+        if pk is None or pk[1] != 6:
+            check(False, 'N: STATUS answered within 5 s at byte %d' % len(got))
+            return
+        wait = pk[6] | pk[7] << 8
+        if wait == 0:
+            ends += 1
+            break
+        conn_ok = conn_ok and pk[9] == 1
+    check(ends == 1 and pk[9] == 136 and len(got) == 600000,
+          'N: the end (136) once, after %d bytes, %d STATUSes in %.1f s (slowest STATUS %.2f s)' % (len(got), statuses, time.time() - t0, slow))
+    check(bytes(got) == HUGE, 'N: the 600,000 bytes arrived byte-exact')
+    check(conn_ok, 'N: every STATUS before the end said status 1')
+    pk = xfer(k, DEV_N, 0x53)
+    check(pk is not None and (pk[6] | pk[7] << 8) == 0 and pk[9] == 136, 'N: STATUS after the end: still 136')
+    pk = xfer(k, DEV_N, 0x43)
+    check(pk is not None and pk[1] == 6, 'N: CLOSE ACKed')
+    # a Lisa that stops half way and CLOSEs: the request is cancelled, the next OPEN is clean
+    pk = xfer(k, DEV_N, 0x4F, 2, bytes([4, 0]), b'N1:https://peer.lisa.test:8443/bundle\0', secs=30)
+    pk = xfer(k, DEV_N, 0x53, secs=5)
+    pk = xfer(k, DEV_N, 0x52, 2, bytes([200, 0]), secs=5)
+    check(pk is not None and pk[1] == 6 and pk[6:] == HUGE[:200], 'N: a second fetch reads from its start')
+    pk = xfer(k, DEV_N, 0x43)
+    check(pk is not None and pk[1] == 6, 'N: CLOSE half way is ACKed')
+    pk = xfer(k, DEV_N, 0x4F, 2, bytes([4, 0]), b'N1:http://peer.lisa.test:8080/hello\0')
+    pk = xfer(k, DEV_N, 0x53)
+    check(pk is not None and pk[6] == 6 and pk[7] == 0 and pk[9] == 1, 'N: the next answer after a CLOSE half way is its own (6 bytes)')
+    pk = xfer(k, DEV_N, 0x52, 2, bytes([6, 0]))
+    check(pk is not None and pk[6:] == b'hello\n', 'N: and reads "hello\\n"')
+    xfer(k, DEV_N, 0x43)
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('card')
@@ -241,6 +315,8 @@ def main():
         check(k.max_turn <= 3 and k.max_turn > 0, 'never more than to_lisa_room (3) bytes a turn (most %d)' % k.max_turn)
         xfer(k, DEV_N, 0x43)
         k.room = SB
+        # ---- an N: answer far bigger than the card's window (16 December 2026), read as Lisa Store reads it ----
+        n_stream(k)
         # ---- no room for an answer (the final review, 16 December 2026): it waits, and the card asks for no
         # hurried turns meanwhile; it hurries only while it can make progress ----
         k.room = 0

@@ -20,6 +20,10 @@
  * (the kernel gives an exchange only a few turns); neither touches the responder or the HTTP client. If the host
  * switches the FujiNet off (or the block goes) during a wait, the session is dead: nothing more is written to the
  * serial block, the request is cancelled and the responder dropped before fuji_card_turn returns.
+ *
+ * N: answers stream (16 December 2026): each turn the HTTP client is given no more of the body than the
+ * responder's window has room for (fujibus_http_room), so a long answer waits with the server while the
+ * Lisa reads; the responder cancels the request (h_cancel) when the Lisa closes, opens again or mounts.
  * SPDX-License-Identifier: GPL-2.0-only
  */
 #include <string.h>
@@ -154,6 +158,10 @@ static int h_http_start(void *ctx, const char *method, const char *url, const ui
 	fuji_http_cancel(&http);                    /* one request at a time */
 	return fuji_http_start(&http, method, url, body, len, on_body, on_done, NULL) == 0 ? 0 : -1;
 }
+static void h_cancel(void *ctx)
+{
+	fuji_http_cancel(&http);                    /* synchronous: nothing more arrives for it */
+}
 static void h_log(void *ctx, const char *msg)
 {
 	port_log(msg);
@@ -226,7 +234,7 @@ static uint32_t h_now(void *ctx)
 	return host_time;
 }
 static const fujibus_host_t host = {
-	h_http_start, h_log, h_disk_present, h_begin, h_data, h_end, h_eject, h_now
+	h_http_start, h_log, h_disk_present, h_begin, h_data, h_end, h_eject, h_now, h_cancel
 };
 
 static void drop(void)
@@ -276,7 +284,7 @@ void fuji_card_turn(struct lisacard_serial *s)
 		drop();
 		return;
 	}
-	fuji_http_poll(&http);
+	fuji_http_poll_max(&http, fujibus_http_room(&fb));   /* no more of an N: answer than its window can take */
 	if (host_time)
 		fuji_http_set_time(host_time);
 	s = cur();
@@ -300,8 +308,10 @@ void fuji_card_turn(struct lisacard_serial *s)
 
 /* a turn soon helps only if it can make progress: bytes for the Lisa wait for a turn at once only while the host
    gave a whole turn's room (less means its ring is nearly full and drains at 9600 baud; none, that it takes
-   nothing: the usual turns are enough) */
+   nothing: the usual turns are enough); the HTTP request only while the N: window has room (full, it waits for
+   the Lisa's READs, which come as stash bytes) */
 int fuji_card_busy(void)
 {
-	return active && !dead && (fuji_http_busy(&http) || stash_len || (fb.tx_count && last_room == LISACARD_SB_DATA));
+	return active && !dead && ((fuji_http_busy(&http) && fujibus_http_room(&fb) > 0) || stash_len ||
+	                           (fb.tx_count && last_room == LISACARD_SB_DATA));
 }
