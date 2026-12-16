@@ -209,13 +209,41 @@ answers as a FujiNet in the turns `ltcp_main()` already has, beside LisaTCP's ex
   to the responder, polls the client, and gives back as many of the responder's bytes as the host
   has room for. The responder's `M:` callbacks are synchronous, so each sends one operation to the
   host and takes card turns (answering LisaTCP's exchanges meanwhile) until the host acknowledges it,
-  10 s at most. The card asks for turns at once while a request runs, or while bytes wait for the
-  Lisa and the host gave a whole turn's room; not when the host has no room (16 December 2026).
+  10 s at most. The card asks for turns at once while a request runs and its answer has room in the
+  window, or while bytes wait for the Lisa and the host gave a whole turn's room; not when the host
+  has no room, nor while the window is full (16 December 2026).
 - The block is `struct lisacard_serial` in `src/lisa/lisacard.h`, in the version-3 block's extension
   after LisaTCP's exchange: a header of 32 bytes, 512 bytes each way, 2048 for a piece of an image.
   The file says what the host keeps between turns and what it sets each turn; the result codes of
   the `M:` operations are its own (`LISACARD_MEDIA_*`), so that the MPL-2.0 kernel uses nothing of
   the responder's.
+
+N: answers stream (16 December 2026). Lisa Store installs programs by downloading bundles of 300 to
+400 KB over `N:`, and the card used to collect a whole answer in its pool first, 128 KiB at most
+(beyond that the Lisa saw 207). Now the responder keeps at most `FUJI_N_WINDOW` bytes of an answer
+(32,767: STATUS's count then stays below 32,768 for programs that read it as a 16-bit integer), and
+answers of any size go through:
+
+- Flow control: each turn the client is polled with `fuji_http_poll_max(&http,
+  fujibus_http_room(&fb))`, so `on_body` is given no more than the window has room for. What it
+  cannot take stays with the connection (over TLS unacknowledged in BearSSL's buffer, over plain
+  TCP in the socket), the TCP window closes and the server waits; time held back like this does not
+  count toward the client's 30 s idle limit. Memory: the window (grown as needed, 32 KiB at most) on
+  top of the client's 8 KiB and BearSSL's 40 KiB, whatever the answer's size.
+- What the Lisa sees: the OPEN's reply (or a POST's first STATUS) is held, as before, until the
+  answer is whole or the window is full, so an answer that fits the window looks exactly as it did.
+  Then the Lisa READs while the rest arrives. STATUS says what is in the window now, with byte 2
+  (connected) 1 while more may come. Lisa Store (`LSTORE-FETCH.TEXT`, `FtStep`) takes "0 waiting"
+  as the end of the download whatever the status says, so a STATUS that would say "0 waiting" while
+  more may come is not answered until bytes (or the end) arrive; if the Lisa gives up and sends
+  something else, that is answered instead. The end (136) comes when the request has finished and
+  the window is drained, and stays. A failure mid-stream drops what is in the window: STATUS says 0
+  waiting, 207 (Lisa Store then finds the bundle short).
+- CLOSE, a new OPEN or an `M:` MOUNT while an answer is still coming cancel its request (the
+  responder's `http_cancel`, which the card has); after a MOUNT the `N:` unit says 207. The card asks
+  for hurried turns for the request only while the window has room.
+- POST and PUT bodies the Lisa WRITEs are still collected whole before they are sent, 128 KiB at
+  most (`FUJI_N_MAX`).
 
 With `-DCARD_NO_FUJI` (`FUJI=0`, and always in LisaTCP's native image) none of it is compiled.
 
@@ -301,7 +329,10 @@ calls `fuji_http_poll()` and `card_turn()` as the card will: plain and TLS GETs,
 bytes, a body to the close, POST, 404, redirects (to a path, a loop, to http://), an untrusted
 certificate, an expired one by `fuji_http_set_time`, cancelling, and the refusal of local and private
 addresses (by name, literal, IPv6 and redirect). All passed, also with `SAN=1`. The client in the ARM
-image ran on the Pi 3 (next).
+image ran on the Pi 3 (next). On 16 December 2026 the delivery limit: 2 MiB over https and http (with
+Content-Length, chunked, and to the close) read through a 32 KiB window that drains at 2 MB/s, never
+more than the room in a poll, byte-exact, one of them with a 32 s pause (past the idle limit); a body
+cut short by a bare close over TLS still NOCONN; `/big` through a 1,000-byte window.
 
 The FujiNet (15 December 2026): `t_fujibus.c` (also built with `-DFB_NO_INET`) and `t_fujibus_media.c`
 test the responder alone, with a stand-in host; `sh tests/lisa/fuji_run.sh`, as root, tests the card's
@@ -313,7 +344,13 @@ room a turn, an answer with no room at all (it waits, with no hurried turns), mo
 can hold while it waits for an acknowledgement, an 800 KB image mounted (BEGIN, DATA..., END), a
 LisaTCP exchange answered during the download, refusals at BEGIN, DATA and END, the FujiNet switched
 off in the middle of a mount, and a block with the FujiNet off left untouched. All four run in `make
--f Makefile.lisa check` and pass.
+-f Makefile.lisa check` and pass. Streaming (16 December 2026): `t_fujibus_stream.c` reads a 1 MiB
+answer (and 300 KB from a slow network, and one just over the window) as Lisa Store does, fed in
+random pieces never larger than the room, byte-exact, the window never over 32,767, STATUS held
+rather than "0 waiting", the end once; and a failure mid-stream (207, nothing stale after it), CLOSE,
+OPEN and MOUNT mid-stream, a POST's long answer, and a host that ignores the room. `fujiterm.py`
+fetches 600,000 bytes over https through the block, read at about 40 KB/s, byte-exact, with no
+hurried turns while the window is full and the Lisa is not reading, and a CLOSE half way.
 
 With Aurora68 (its docs/28-lisa.md, section 61): `tools/lisa/fujinet-check.sh` in its PC emulator, the
 card as a process on a TAP, LisaFuji's three tests passed and Lisa Store listed 14 programs from
