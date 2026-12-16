@@ -89,6 +89,15 @@ if [ $r -ne 0 ]; then
     echo "--- the servers' log"; tail -n 15 "$work/peer.log"
     exit 1
 fi
+# 18 December 2026: the cut answer was resumed (one line each in the card's log), and the log is quiet by default
+[ "$(grep -c 'fuji_http: resuming (try ' "$work/card.log")" = 2 ] ||
+    { echo "fuji_run.sh: FAILED: not two resumes in the card's log"; grep fuji_http "$work/card.log"; exit 1; }
+[ "$(grep -c '^req 8443 GET /cut-rst/fujiterm/2 .* range=bytes=' "$work/peer.log")" = 2 ] ||
+    { echo "fuji_run.sh: FAILED: the server did not see two requests with a Range"; exit 1; }
+if grep -q '<- dev\|STATUS ->' "$work/card.log"; then
+    echo "fuji_run.sh: FAILED: a line per packet in the card's log without -v"; exit 1
+fi
+grep -q 'OPEN ' "$work/card.log" || { echo "fuji_run.sh: FAILED: no OPEN line in the card's log"; exit 1; }
 [ -s "$work/peer.err" ] && { echo "fuji_run.sh: the servers' errors:"; cat "$work/peer.err"; exit 1; }
 echo "fuji_run.sh: passed"
 exit 0

@@ -258,6 +258,37 @@ answers of any size go through:
   state (TCP state, its error, bytes received, the window, zero windows, RTOs, the pool's free
   bytes). The responder adds `HTTP done: status 207 in the middle of the answer: N unread bytes
   dropped`.
+- Resuming (18 December 2026, for that failure): a GET whose answer was 200 with a Content-Length
+  is not failed when its connection ends before the body's end (an RST, a close without TLS's
+  close_notify or before the length's end, a TLS error, 30 s with nothing). The client
+  (`fuji_http.c`, `fail_or_resume`) waits 0.5 s (then 1 s, then 2 s), connects again to the same
+  final URL after any redirects, with the first request's address checks made again on the new
+  lookup, and asks for the rest: `Range: bytes=N-` with N the bytes already given to the responder,
+  and `If-Range:` the first answer's strong ETag, else its Last-Modified. It takes the answer only if
+  it is a 206 whose `Content-Range` is exactly `bytes N-(length-1)/length` with the first answer's
+  length, whose Content-Length matches, and whose ETag is the first answer's (or, without an ETag,
+  whose Last-Modified is not another). Anything else, a 200 with the whole body again (the server
+  ignored the Range, or the file changed and If-Range did not match), a redirect, another range,
+  another ETag, fails the request as before (207): no bytes are skipped or delivered twice, and
+  nothing of another file is mixed in. Three resumes per request at most; the fourth cut fails it.
+  Each resume is one line at WARN: `fuji_http: resuming (try N of 3) after: REASON; N body bytes
+  delivered, M to come; tcp state ...`. Not resumed: POST and PUT (never sent twice), chunked bodies
+  and bodies that run to the close (no length to check the rest against). An `M:` mount's download
+  is a GET through the same client, and is resumed the same way.
+  The responder hears nothing of it: its window goes on serving the Lisa's READs, and the client is
+  polled with the window's room as before. The risk left: Lisa Store takes a STATUS that says "0
+  waiting" as the end, and a held STATUS says so after 3 s. A cut is found only when the client
+  reads past what it had (while the window is full the client does not read), so a resume normally
+  starts with the window nearly full, which lasts about 17 s at 19,200 baud (about 3 s at 115,200):
+  a resume that takes longer than that plus 3 s (a slow name lookup, a connection that times out,
+  10 s an address) still ends Lisa Store's download, and it says "The download did not arrive
+  whole." rather than "stopped half way".
+- The responder's log (18 December 2026): a line per packet (`<- dev .. cmd ..`), per STATUS answer
+  (`STATUS -> ...`) and per poll of the clock, adapter or WiFi only when it is asked for: the host
+  build's `-v` (`riptide-lisacard -v`; lisarun's card at INFO), or a card built with
+  `make -f Makefile.lisa arm ... FUJI_VERBOSE=1` (the Pi's card has no `-v`). Without it a download
+  leaves only its OPEN, its end (`HTTP done: ...`), failures, resumes and mounts, so the Pi's 64 KiB
+  kernel log keeps hours of them instead of the last thousand packets.
 - CLOSE, a new OPEN or an `M:` MOUNT while an answer is still coming cancel its request (the
   responder's `http_cancel`, which the card has); after a MOUNT the `N:` unit says 207. The card asks
   for hurried turns for the request only while its body is coming (the last poll gave bytes): not
@@ -352,7 +383,13 @@ addresses (by name, literal, IPv6 and redirect). All passed, also with `SAN=1`. 
 image ran on the Pi 3 (next). On 16 December 2026 the delivery limit: 2 MiB over https and http (with
 Content-Length, chunked, and to the close) read through a 32 KiB window that drains at 2 MB/s, never
 more than the room in a poll, byte-exact, one of them with a 32 s pause (past the idle limit); a body
-cut short by a bare close over TLS still NOCONN; `/big` through a 1,000-byte window.
+cut short by a bare close over TLS still NOCONN; `/big` through a 1,000-byte window. On 18 December
+2026 resuming: `https_peer.py`'s `/cut-*` paths cut a 200,000-byte answer after 30,000 bytes (an RST,
+or a close) and honour a Range; one, two and three resumes over http and https, through a 32 KiB
+window, after a redirect, with only a Last-Modified, all byte-exact; four cuts fail (207); a resume
+answered 200, with a Content-Range a byte late or with another ETag fails with nothing more
+delivered; a POST cut half way is not sent again; the script checks the Range and If-Range the
+server saw.
 
 The FujiNet (15 December 2026): `t_fujibus.c` (also built with `-DFB_NO_INET`) and `t_fujibus_media.c`
 test the responder alone, with a stand-in host; `sh tests/lisa/fuji_run.sh`, as root, tests the card's
@@ -375,7 +412,12 @@ hurried turns while the window is full and the Lisa is not reading, and a CLOSE 
 answered after 3.0 s with "0 waiting, connected, 1", no hurried turns during the wait, byte-exact.
 `t_fuji_http.c` also checks the hold limit (5 s in the test): held that long with nothing read, https
 and http end NOCONN; and (fix round 2) a slow steady reader, 600,000 bytes over 12 s past a 2 s limit,
-completes byte-exact.
+completes byte-exact. Resuming (18 December 2026): `t_fujibus_stream.c` reads a 267,776-byte answer at
+Lisa Store's pace at 19,200 baud (140 ms a READ) with the network silent for 4 s after 174,000 bytes (a
+resume): byte-exact, no "0 waiting" before the end; with 25 s of silence it does say "0 waiting" first
+(the risk above); and the log has no line per packet or STATUS unless `verbose` is set. `fujiterm.py`
+reads `https://peer/cut-rst/fujiterm/2` (reset twice) through the block as Lisa Store does, byte-exact,
+and `fuji_run.sh` checks the card's log for the two resumes and for no line per packet.
 
 With Aurora68 (its docs/28-lisa.md, section 61): `tools/lisa/fujinet-check.sh` in its PC emulator, the
 card as a process on a TAP, LisaFuji's three tests passed and Lisa Store listed 14 programs from

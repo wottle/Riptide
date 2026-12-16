@@ -192,6 +192,8 @@ struct fujibus
 
   int baud; /* last serial_baud= seen on /config; informational */
   int allow_local; /* LISAEM_FUJINET_ALLOW_LOCAL: let the Lisa reach local/private addresses */
+  int verbose; /* 18 December 2026: log every packet, STATUS answer and poll (0: only OPENs, ends, mounts and
+                * failures); set it after fujibus_init */
 };
 
 void fujibus_init(fujibus_t *fb, const fujibus_host_t *host, void *ctx);

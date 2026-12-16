@@ -154,6 +154,52 @@ static void stream_one(const uint8_t *ans, size_t total, int slow)
   fujibus_free(&fb);
 }
 
+/* Lisa Store's pace at 19,200 baud (18 December 2026): a READ of 256 and its 266-byte reply take about 140 ms, a
+ * STATUS once all it said is read; the network fills the window at once, except for gap_ms after cut_at bytes (the
+ * card resuming a GET cut short: fuji_http.c says nothing to the responder meanwhile).  0 if the Lisa read the whole
+ * answer byte-exact and its end (136); -1 if a STATUS said "0 waiting" before it (Lisa Store's end: the download
+ * "did not arrive whole"). */
+static int lisastore_pace(const uint8_t *ans, size_t total, size_t cut_at, uint32_t gap_ms, int verbose)
+{
+  fujibus_t fb; static uint8_t got[300000]; size_t got_len = 0; uint32_t t = 5000000u, gap_end = 0;
+  int m, done = 0, r = 0; unsigned wait;
+  fujibus_init(&fb, &H, 0);
+  fb.verbose = verbose;
+  fujibus_poll(&fb, t);
+  fed = 0;
+  open_get(&fb, "N1:HTTPS://example.com/bundle.lsb");
+#define NET() do { \
+    if (!gap_end && fed < cut_at) host_feed(&fb, ans, total, cut_at - fed); \
+    if (!gap_end && fed >= cut_at) gap_end = t + gap_ms; \
+    if (gap_end && t >= gap_end) host_feed(&fb, ans, total, total); \
+    if (fed == total && !done) { fujibus_http_done(&fb, FUJI_ST_OK, NULL, 0); done = 1; } } while (0)
+  NET();
+  m = reply(&fb); assert(m == 6 && pk[1] == 6);
+  for (;;)
+  {
+    status(&fb); m = reply(&fb);
+    while (!m) /* held: the card's turns go on */
+    {
+      t += 100; fujibus_poll(&fb, t); NET(); m = reply(&fb);
+    }
+    assert(m == 10 && pk[1] == 6);
+    wait = waiting_of();
+    if (!wait) { r = pk[9] == 136 && got_len == total && !memcmp(got, ans, total) ? 0 : -1; break; }
+    while (wait)
+    {
+      unsigned want = wait > 256 ? 256 : wait;
+      readn(&fb, want); t += 140; fujibus_poll(&fb, t);
+      m = reply(&fb); assert(m == 6 + (int)want && pk[1] == 6);
+      memcpy(got + got_len, pk + 6, want); got_len += want; wait -= want;
+      NET();
+    }
+  }
+#undef NET
+  closeu(&fb); reply(&fb);
+  fujibus_free(&fb);
+  return r;
+}
+
 int main(void)
 {
   static uint8_t ans[1048576 + 4321];
@@ -325,6 +371,23 @@ int main(void)
   closeu(&fb); reply(&fb);
 
   fujibus_free(&fb);
+
+  /* 18 December 2026: the card resumes a GET cut short (fuji_http.c); the responder sees only a pause in the body.
+   * At Lisa Store's pace a full window lasts about 18 s, so a resume of a few seconds is not seen at all. */
+  lastlog[0] = 0;
+  assert(lisastore_pace(ans, 267776, 174000, 4000, 0) == 0);
+  printf("Lisa Store's pace, a 4 s resume after 174,000 bytes: the whole answer, byte-exact, no early end\n");
+  /* the log is quiet by default: no line per packet, STATUS or READ; the OPEN and the end are there */
+  assert(!strstr(lastlog, "<- dev") && !strstr(lastlog, "STATUS ->") && strstr(lastlog, "OPEN ") &&
+         strstr(lastlog, "HTTP done: status 1"));
+  /* the risk that is left: a pause longer than the window lasts and the 3 s hold is Lisa Store's end */
+  assert(lisastore_pace(ans, 267776, 174000, 25000, 0) == -1);
+  printf("a 25 s pause (longer than the window lasts): STATUS says 0 waiting first, as before (the risk left)\n");
+  /* verbose: every packet and STATUS is logged */
+  lastlog[0] = 0;
+  assert(lisastore_pace(ans, 40000, 40000, 0, 1) == 0);
+  assert(strstr(lastlog, "<- dev 71 cmd 53") && strstr(lastlog, "STATUS -> "));
+
   printf("stream tests passed\n");
   return 0;
 }

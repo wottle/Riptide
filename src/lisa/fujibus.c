@@ -213,6 +213,14 @@ static void flog(fujibus_t *fb, const char *fmt, ...)
   va_end(ap);
   fb->host->log(fb->ctx, buf);
 }
+/* a line for every packet, STATUS or poll only when the host asks for them (fb->verbose, 18 December 2026): on the
+ * Pi the card's log is the kernel's 64 KiB ring, and a download's packets pushed everything else out of it */
+#define VLOG(fb, ...) \
+  do \
+  { \
+    if ((fb)->verbose) \
+      flog(fb, __VA_ARGS__); \
+  } while (0)
 
 uint8_t fujibus_checksum(const uint8_t *buf, size_t n)
 {
@@ -1021,7 +1029,7 @@ static void send_status(fujibus_t *fb)
   p[1] = (w >> 8) & 0xFF;
   p[2] = fb->n_busy ? 1 : 0; /* connected: more may come */
   p[3] = (uint8_t)st;
-  flog(fb, "STATUS -> %u waiting, connected %d, status %d", (unsigned)w, p[2], st);
+  VLOG(fb, "STATUS -> %u waiting, connected %d, status %d", (unsigned)w, p[2], st);
   send_reply(fb, 0x71, ACK, p, 4);
 }
 
@@ -1202,10 +1210,10 @@ static void handle(fujibus_t *fb, const uint8_t *pkt, size_t n)
          fujibus_checksum(z, n) == pkt[4] ? "ok" : "wrong");
     return;
   }
-  flog(fb, "<- dev %02X cmd %02X desc %02X, %u bytes", dev, cmd, desc, (unsigned)n);
+  VLOG(fb, "<- dev %02X cmd %02X desc %02X, %u bytes", dev, cmd, desc, (unsigned)n);
   if (fb->status_held) /* the Lisa gave up waiting for it: this packet is answered instead */
   {
-    flog(fb, "the held STATUS is dropped: the Lisa spoke again");
+    VLOG(fb, "the held STATUS is dropped: the Lisa spoke again");
     fb->status_held = 0;
   }
   npar = FIELD_BYTES[desc & 7];
@@ -1221,7 +1229,7 @@ static void handle(fujibus_t *fb, const uint8_t *pkt, size_t n)
     {
       uint8_t a[512];
       memset(a, 'A', sizeof a);
-      flog(fb, "FujiNet ready? -> 512 A's");
+      VLOG(fb, "FujiNet ready? -> 512 A's");
       send_reply(fb, dev, ACK, a, sizeof a);
       return;
     }
@@ -1229,14 +1237,14 @@ static void handle(fujibus_t *fb, const uint8_t *pkt, size_t n)
     {
       uint8_t cfg[140];
       adapter_config(cfg);
-      flog(fb, "adapter config?");
+      VLOG(fb, "adapter config?");
       send_reply(fb, dev, ACK, cfg, sizeof cfg);
       return;
     }
     if (cmd == 0xFA)
     {
       uint8_t c = 3;
-      flog(fb, "WiFi status? -> 3 (connected)");
+      VLOG(fb, "WiFi status? -> 3 (connected)");
       send_reply(fb, dev, ACK, &c, 1);
       return;
     }
@@ -1259,7 +1267,7 @@ static void handle(fujibus_t *fb, const uint8_t *pkt, size_t n)
       c[3] = (uint8_t)tmv.hour;
       c[4] = (uint8_t)tmv.min;
       c[5] = (uint8_t)tmv.sec;
-      flog(fb, "clock? -> %04d-%02d-%02d %02d:%02d:%02d", tmv.year, tmv.mon, tmv.mday, tmv.hour, tmv.min, tmv.sec);
+      VLOG(fb, "clock? -> %04d-%02d-%02d %02d:%02d:%02d", tmv.year, tmv.mon, tmv.mday, tmv.hour, tmv.min, tmv.sec);
       send_reply(fb, dev, ACK, c, 6);
       return;
     }

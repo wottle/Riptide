@@ -286,6 +286,37 @@ def n_stream(k):
     xfer(k, DEV_N, 0x43)
 
 
+def n_resume(k):
+    """18 December 2026: https://peer/cut-rst/fujiterm/2 (200,000 bytes, the connection reset after 30,000 and again
+    after 60,000; the card resumes each with a Range) read as Lisa Store reads it (FtStep: READs of 256 until what
+    STATUS said is read, then STATUS; "0 waiting" is the end). The Lisa sees one answer, byte-exact."""
+    k.room = SB
+    pk = xfer(k, DEV_N, 0x4F, 2, bytes([4, 0]), b'N1:https://peer.lisa.test:8443/cut-rst/fujiterm/2\0', secs=30)
+    check(pk is not None and pk[1] == 6, 'N: OPEN of https://peer/cut-rst (cut twice) is ACKed')
+    got, statuses, t0, pk = bytearray(), 0, time.time(), xfer(k, DEV_N, 0x53, secs=5)
+    while pk is not None and pk[1] == 6:
+        statuses += 1
+        wait = pk[6] | pk[7] << 8
+        if wait == 0:
+            break
+        while wait:
+            want = min(wait, 256)
+            r = xfer(k, DEV_N, 0x52, 2, bytes([want & 255, want >> 8]), secs=5)
+            if r is None or r[1] != 6 or len(r) != 6 + want:
+                check(False, 'N: READ %d at byte %d of the resumed answer' % (want, len(got)))
+                return
+            got += r[6:]
+            wait -= want
+            ahead = len(got) / 40000.0 - (time.time() - t0)
+            if ahead > 0:
+                time.sleep(ahead)
+        pk = xfer(k, DEV_N, 0x53, secs=5)
+    check(pk is not None and pk[9] == 136 and bytes(got) == HUGE[:200000],
+          'N: an answer cut twice and resumed arrives whole and byte-exact (%d bytes, %d STATUSes, then %s)' %
+          (len(got), statuses, None if pk is None else pk[9]))
+    xfer(k, DEV_N, 0x43)
+
+
 def n_slow(k):
     """https://peer/slow (50,000 bytes, a 4.5 s pause after 40,000) read as LisaChat reads (AICHAT-BOARD.TEXT,
     PollStatus): STATUS, READ what is waiting, and "0 waiting, connected, status 1" means ask again. A STATUS held
@@ -370,6 +401,7 @@ def main():
         # ---- an N: answer far bigger than the card's window (16 December 2026), read as Lisa Store reads it ----
         n_stream(k)
         n_slow(k)
+        n_resume(k)
         # ---- no room for an answer (the final review, 16 December 2026): it waits, and the card asks for no
         # hurried turns meanwhile; it hurries only while it can make progress ----
         k.room = 0

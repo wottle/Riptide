@@ -45,6 +45,17 @@ $(FUJI_STAMP):
 	@mkdir -p $(BUILD)
 	@rm -f $(BUILD)/fuji-*.stamp
 	@touch $@
+# FUJI_VERBOSE=1 (18 December 2026): the responder logs every packet, STATUS answer and poll, as the host build's -v
+# does (the Pi's card has no -v); fuji_card.c is compiled again when it changes
+FUJI_VERBOSE ?= 0
+ifeq ($(FUJI_VERBOSE),1)
+  FUJI_DEFS += -DFUJI_VERBOSE
+endif
+FUJIV_STAMP := $(BUILD)/fujiv-$(FUJI_VERBOSE).stamp
+$(FUJIV_STAMP):
+	@mkdir -p $(BUILD)
+	@rm -f $(BUILD)/fujiv-*.stamp
+	@touch $@
 
 # ---- BearSSL, for fuji_http.c (15 December 2026) ----
 BEARSSL   ?= deps/bearssl-0.6
@@ -106,6 +117,9 @@ $(BUILD)/host/fuji_ta.o: $(BUILD)/fuji_ta.c
 $(HOSTDIR)/lagoon/%.o: $(LAGOON)/src/%.c $(HDRS) $(LAGOON_HDRS)
 	@mkdir -p $(dir $@)
 	$(HOSTCC) $(HOSTCFLAGS) $(CARD_DEFS) $(FUJI_DEFS) $(LAGOON_CFLAGS) -c -o $@ $<
+ifneq ($(FUJI),0)
+$(HOSTDIR)/lisa/fuji_card.o: $(FUJIV_STAMP)
+endif
 $(BUILD)/riptide-lisacard: $(HOST_OBJ) $(HOST_BOBJ) $(HOST_TA) $(HOST_LOBJ) $(FUJI_STAMP)
 	$(HOSTCC) $(HOSTCFLAGS) -o $@ $(HOST_OBJ) $(HOST_BOBJ) $(HOST_TA) $(HOST_LOBJ)
 
@@ -172,6 +186,9 @@ $(BUILD)/arm/fuji_ta.o: $(BUILD)/fuji_ta.c
 $(ARMDIR)/lagoon/%.o: $(LAGOON)/src/%.c $(HDRS) $(LAGOON_HDRS)
 	@mkdir -p $(dir $@)
 	$(ARMCC) $(ARMCFLAGS) $(CARD_DEFS) $(FUJI_DEFS) $(LAGOON_CFLAGS) -c -o $@ $<
+ifneq ($(FUJI),0)
+$(ARMDIR)/lisa/fuji_card.o: $(FUJIV_STAMP)
+endif
 $(BUILD)/lisa-net.elf: $(ARM_OBJ) $(SDK)/a68arm.ld $(FUJI_STAMP)
 	$(ARMLD) -EB -T $(SDK)/a68arm.ld --emit-relocs --gc-sections $(ARMLDQUIET) -o $@ $(ARM_OBJ) -Map $(BUILD)/lisa-net.map
 $(BUILD)/lisa-net.a68: $(BUILD)/lisa-net.elf
