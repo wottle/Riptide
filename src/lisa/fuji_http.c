@@ -56,7 +56,6 @@ struct fuji_http_x {
 	const char *path;                           /* in url: from its '/' (or "/") */
 	u16 port;
 	u8 https, redirects, naddr, at;
-	int status;                                 /* FH_FAIL's, for on_done */
 	u8 *body;                                   /* the request's body (a copy) */
 	u32 body_len;
 	u8 *req;                                    /* the request's head as it goes out (the body follows it) */
@@ -76,6 +75,9 @@ struct fuji_http_x {
 	u8 held;                                    /* this poll stopped at the budget: the body waits for room */
 	u32 free_mark;                              /* rt_now_ms() at the last body delivery or poll not held back */
 	u32 rx_at, rx_n;                            /* plain http: bytes received and not yet fed (rx[rx_at..]) */
+	u32 delivered;                              /* body bytes given to on_body (for the failure's log line) */
+	int neterr;                                 /* the last send's or receive's error (a positive RT_E*) */
+	const char *why;                            /* fail_later's reason */
 	char location[FUJI_HTTP_URL_MAX];
 	u8 head[FH_HEAD_MAX];
 	u8 rx[FH_RX];
@@ -132,9 +134,45 @@ static void finish(struct fuji_http *h, int status)
 		done(c, status);
 }
 
-static void fail_later(struct fuji_http *h)
+static int so_error(int fd);
+
+/* The request fails (NOCONN), and says why in the card's log at WARN, which the Pi's kernel log keeps (17 December
+   2026: on the owner's Pi 3 a 267,776-byte bundle stopped at 65% for Lisa Store, and nothing said why; on a PC it
+   never failed): the reason, how much of the body came, and the connection's state then. */
+static void fail(struct fuji_http *h, const char *why)
 {
-	h->x->status = FUJI_ST_NOCONN;
+	struct fuji_http_x *x = h->x;
+	struct rt_tcp_info ti;
+	u32 len = sizeof ti;
+	char left[24];
+	int err = 0;
+	memset(&ti, 0, sizeof ti);
+	left[0] = 0;
+	if (x->fd >= 0) {
+		rt_api_getsockopt(&ctx, x->fd, RT_IPPROTO_TCP, RT_TCP_INFO, &ti, &len);
+		err = so_error(x->fd);
+	}
+	if (x->in_body && x->mode == BODY_LENGTH)
+		rt_snprintf(left, sizeof left, ", %lu to come", (unsigned long)x->left);
+	rt_log(RT_LOG_WARN, "fuji_http: failed: %s; %lu body bytes delivered%s", why, (unsigned long)x->delivered, left);
+	rt_log(RT_LOG_WARN, "fuji_http: tcp state %u error %d (last %d), %lu bytes in, window %lu, %lu zero windows "
+	       "%lu ms, %lu RTOs; pool %lu free", ti.tcpi_state, err, x->neterr, (unsigned long)ti.tcpi_bytes_received,
+	       (unsigned long)ti.tcpi_rcv_wnd, (unsigned long)ti.tcpi_zwin_out, (unsigned long)ti.tcpi_zwin_ms,
+	       (unsigned long)ti.tcpi_rto_timeouts, (unsigned long)rt_os_mem_avail(NULL));
+	finish(h, FUJI_ST_NOCONN);
+}
+
+/* a send or receive that failed: its error said (RT_ECONNRESET, 54, is the server's or a middlebox's reset) */
+static void fail_net(struct fuji_http *h, const char *what)
+{
+	char why[40];
+	rt_snprintf(why, sizeof why, "%s failed (error %d)", what, h->x->neterr);
+	fail(h, why);
+}
+
+static void fail_later(struct fuji_http *h, const char *why)
+{
+	h->x->why = why;
 	h->state = FH_FAIL;
 }
 
@@ -290,7 +328,7 @@ static void connect_next(struct fuji_http *h)
 		}
 		close_conn(x);
 	}
-	fail_later(h);
+	fail_later(h, x->naddr ? "no address could be reached" : "no address for the name");
 }
 
 /* a name server is known (from DHCP, or configured) */
@@ -330,7 +368,7 @@ static void resolve(struct fuji_http *h)
 	}
 	x->look = rt_dns_lookup_start(&ctx, x->host, RT_AF_UNSPEC, 0, FH_LOOK_MS, &err);
 	if (!x->look) {
-		fail_later(h);
+		fail_later(h, "the name lookup could not start");
 		return;
 	}
 	h->state = FH_RESOLVE;
@@ -429,7 +467,7 @@ static void connected(struct fuji_http *h)
 	x->rx_at = x->rx_n = 0;                     /* nothing left over from an earlier connection (a redirect) */
 	x->free_mark = rt_now_ms();
 	if (build_request(x) < 0 || (x->https && tls_start(x) < 0)) {
-		fail_later(h);
+		fail_later(h, "no memory for the request or TLS");
 		return;
 	}
 	h->state = FH_IO;
@@ -451,7 +489,7 @@ static int parse_head(struct fuji_http *h)
 	nl = strchr(p, '\n');
 	if (rt_strncasecmp(p, "HTTP/1.", 7) || !nl || nl - p < 12 || p[8] != ' ' || !is_digit(p[9]) ||
 	    !is_digit(p[10]) || !is_digit(p[11])) {
-		finish(h, FUJI_ST_NOCONN);
+		fail(h, "not an HTTP answer");
 		return 1;
 	}
 	x->code = (p[9] - '0') * 100 + (p[10] - '0') * 10 + (p[11] - '0');
@@ -500,7 +538,13 @@ static int parse_head(struct fuji_http *h)
 		return 1;
 	}
 	if (x->code < 200 || x->code > 299) {       /* no body for the Lisa: only the status */
-		finish(h, x->code == 404 || x->code == 410 ? FUJI_ST_NOTFOUND : FUJI_ST_NOCONN);
+		char why[16];
+		if (x->code == 404 || x->code == 410) {
+			finish(h, FUJI_ST_NOTFOUND);
+			return 1;
+		}
+		rt_snprintf(why, sizeof why, "HTTP %d", x->code);
+		fail(h, why);
 		return 1;
 	}
 	if (!strcmp(x->method, "HEAD") || x->code == 204 || x->code == 205 || (!chunked && have_len > 0 && !len)) {
@@ -508,7 +552,7 @@ static int parse_head(struct fuji_http *h)
 		return 1;
 	}
 	if (have_len < 0 && !chunked) {
-		finish(h, FUJI_ST_NOCONN);
+		fail(h, "a Content-Length that cannot be read");
 		return 1;
 	}
 	x->in_body = 1;
@@ -523,8 +567,10 @@ static int parse_head(struct fuji_http *h)
 static int give(struct fuji_http *h, const u8 *p, u32 n)
 {
 	u32 g = h->gen;
-	if (n)
+	if (n) {
 		h->x->free_mark = rt_now_ms();          /* the body moves: the reader is reading (the hold limit) */
+		h->x->delivered += n;
+	}
 	if (n && h->on_body)
 		h->on_body(h->ctx, p, n);
 	return h->gen != g;
@@ -583,7 +629,7 @@ static int chunk_byte(struct fuji_http *h, u8 c)
 		finish(h, FUJI_ST_OK);
 		return 1;
 	}
-	finish(h, FUJI_ST_NOCONN);                  /* not a chunked body */
+	fail(h, "a chunked body's framing is wrong");
 	return 1;
 }
 
@@ -597,7 +643,7 @@ static int feed(struct fuji_http *h, const u8 *p, u32 n, u32 *used)
 		if (!x->in_body) {                      /* the head, to its empty line */
 			while (n) {
 				if (x->head_len >= sizeof x->head) {
-					finish(h, FUJI_ST_NOCONN);
+					fail(h, "the answer's head is too long");
 					return 1;
 				}
 				x->head[x->head_len++] = *p++;
@@ -649,7 +695,10 @@ static int feed(struct fuji_http *h, const u8 *p, u32 n, u32 *used)
 static void at_eof(struct fuji_http *h, int clean)
 {
 	struct fuji_http_x *x = h->x;
-	finish(h, x->in_body && x->mode == BODY_CLOSE && clean ? FUJI_ST_OK : FUJI_ST_NOCONN);
+	if (x->in_body && x->mode == BODY_CLOSE && clean)
+		finish(h, FUJI_ST_OK);
+	else
+		fail(h, clean ? "closed before the answer's end" : "closed without TLS's close_notify");
 }
 
 /* a 3xx with a Location: https only, the new host checked, at most FH_REDIRECTS of them */
@@ -660,7 +709,7 @@ static void start_redirect(struct fuji_http *h)
 	const char *loc = x->location, *scheme = x->https ? "https" : "http";
 	int n;
 	if (!loc[0] || x->redirects >= FH_REDIRECTS) {
-		finish(h, FUJI_ST_NOCONN);
+		fail(h, "a redirect without a Location, or too many");
 		return;
 	}
 	if (!rt_strncasecmp(loc, "https://", 8) || !rt_strncasecmp(loc, "http://", 7))
@@ -677,14 +726,13 @@ static void start_redirect(struct fuji_http *h)
 		n = rt_snprintf(url, sizeof url, "%s://%s%.*s%s", scheme, x->auth, (int)(slash - x->path + 1), x->path, loc);
 	}
 	if (n <= 0 || (u32)n >= sizeof url) {
-		finish(h, FUJI_ST_NOCONN);
+		fail(h, "a redirect's URL too long");
 		return;
 	}
 	close_conn(x);
 	memcpy(x->url, url, (u32)n + 1);
 	if (parse_url(x) < 0 || !x->https || (!allow_local && fujibus_host_is_local(x->auth))) {
-		rt_log(RT_LOG_INFO, "fuji_http: a redirect refused (https only, no local or private addresses)");
-		finish(h, FUJI_ST_NOCONN);
+		fail(h, "a redirect refused (https only, no local or private addresses)");
 		return;
 	}
 	x->redirects++;
@@ -704,7 +752,10 @@ static int net_send(struct fuji_http_x *x, const u8 *p, u32 n)   /* bytes taken,
 	int r = rt_api_send(&ctx, x->fd, p, n, RT_MSG_DONTWAIT);
 	if (r > 0)
 		return r;
-	return r == -RT_EAGAIN ? 0 : -1;
+	if (r == -RT_EAGAIN)
+		return 0;
+	x->neterr = -r;
+	return -1;
 }
 
 static int net_recv(struct fuji_http_x *x, u8 *p, u32 n)         /* bytes, 0 none now, -1 the end, -2 failed */
@@ -714,7 +765,10 @@ static int net_recv(struct fuji_http_x *x, u8 *p, u32 n)         /* bytes, 0 non
 		return r;
 	if (r == 0)
 		return -1;
-	return r == -RT_EAGAIN ? 0 : -2;
+	if (r == -RT_EAGAIN)
+		return 0;
+	x->neterr = -r;
+	return -2;
 }
 
 static void io_plain(struct fuji_http *h)
@@ -726,7 +780,7 @@ static void io_plain(struct fuji_http *h)
 		const u8 *q = req_next(x, &k);
 		r = net_send(x, q, k);
 		if (r < 0) {
-			finish(h, FUJI_ST_NOCONN);
+			fail_net(h, "send");
 			return;
 		}
 		if (!r)
@@ -759,7 +813,7 @@ static void io_plain(struct fuji_http *h)
 			return;
 		}
 		if (r < 0) {
-			finish(h, FUJI_ST_NOCONN);
+			fail_net(h, "receive");
 			return;
 		}
 		x->mark = rt_now_ms();
@@ -784,8 +838,11 @@ static void io_tls(struct fuji_http *h)
 				at_eof(h, 1);
 				return;
 			}
-			rt_log(RT_LOG_INFO, "fuji_http: TLS error %d", err);
-			finish(h, FUJI_ST_NOCONN);
+			{
+				char why[40];
+				rt_snprintf(why, sizeof why, "TLS error %d", err);
+				fail(h, why);
+			}
 			return;
 		}
 		if (st & BR_SSL_RECVAPP) {              /* copied out first: on_body may end the request */
@@ -808,7 +865,7 @@ static void io_tls(struct fuji_http *h)
 			b = br_ssl_engine_sendrec_buf(e, &len);
 			r = net_send(x, b, (u32)len);
 			if (r < 0) {
-				finish(h, FUJI_ST_NOCONN);
+				fail_net(h, "send");
 				return;
 			}
 			if (r) {
@@ -839,7 +896,7 @@ static void io_tls(struct fuji_http *h)
 				return;
 			}
 			if (r < 0) {
-				finish(h, FUJI_ST_NOCONN);
+				fail_net(h, "receive");
 				return;
 			}
 			if (r) {
@@ -898,7 +955,7 @@ int fuji_http_start(struct fuji_http *h, const char *method, const char *url, co
 	h->ctx = cbctx;
 	if (!allow_local && fujibus_host_is_local(x->auth)) {
 		rt_log(RT_LOG_INFO, "fuji_http: %s refused (a local or private address)", x->auth);
-		fail_later(h);                          /* on_done comes from the next poll, never from here */
+		fail_later(h, "a local or private address");                          /* on_done comes from the next poll, never from here */
 		return 0;
 	}
 	resolve(h);
@@ -916,13 +973,13 @@ void fuji_http_poll_max(struct fuji_http *h, size_t max)
 	x = h->x;
 	switch (h->state) {
 	case FH_FAIL:
-		finish(h, x->status);
+		fail(h, x->why ? x->why : "?");
 		return;
 	case FH_NET:
 		if (have_servers())
 			resolve(h);
 		else if (rt_now_ms() - x->mark >= FH_LOOK_MS)
-			finish(h, FUJI_ST_NOCONN);
+			fail(h, "no name server (DHCP) in time");
 		return;
 	case FH_RESOLVE:
 		resolved(h);
@@ -957,14 +1014,13 @@ void fuji_http_poll_max(struct fuji_http *h, size_t max)
 		if (x->held) {                          /* waiting for room, not for the server: not idle, */
 			x->mark = rt_now_ms();
 			if (rt_now_ms() - x->free_mark >= hold_limit) {     /* but nothing delivered for minutes: nobody reads */
-				rt_log(RT_LOG_INFO, "fuji_http: the body was not read for %u s: the request ends", (unsigned)(hold_limit / 1000u));
-				finish(h, FUJI_ST_NOCONN);
+				fail(h, "the body was not read for the hold limit (nobody reads)");
 			}
 			return;
 		}
 		x->free_mark = rt_now_ms();             /* not held back (give() also marks every delivery) */
 		if (rt_now_ms() - x->mark >= FH_IDLE_MS)
-			finish(h, FUJI_ST_NOCONN);
+			fail(h, "nothing sent or received for 30 s");
 		return;
 	}
 }

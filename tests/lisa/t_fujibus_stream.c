@@ -20,7 +20,9 @@ static int started, cancels, disk;
 static char lastmethod[8];
 static int hs(void *c, const char *m, const char *u, const uint8_t *b, size_t n)
 { (void)c; (void)u; (void)b; (void)n; started++; snprintf(lastmethod, sizeof lastmethod, "%s", m); return 0; }
-static void lg(void *c, const char *m) { (void)c; (void)m; }
+static char lastlog[4096];
+static void lg(void *c, const char *m)
+{ (void)c; if (strlen(lastlog) + strlen(m) + 2 < sizeof lastlog) { strcat(lastlog, m); strcat(lastlog, "\n"); } }
 static int dp(void *c) { (void)c; return disk; }
 static int mbegin(void *c, const char *name, uint32_t total) { (void)c; (void)name; (void)total; return 0; }
 static int mdata(void *c, const uint8_t *p, size_t n) { (void)c; (void)p; (void)n; return 0; }
@@ -192,7 +194,10 @@ int main(void)
   status(&fb); m = reply(&fb); assert(waiting_of() == FUJI_N_WINDOW && pk[9] == 1);
   readn(&fb, 256); reply(&fb);
   host_feed(&fb, ans, sizeof ans, 256);
+  lastlog[0] = 0;
   fujibus_http_done(&fb, FUJI_ST_NOCONN, NULL, 0); assert(reply(&fb) == 0);
+  /* 17 December 2026: the log says what the failure took from the Lisa (the bytes it had not read yet) */
+  assert(strstr(lastlog, "HTTP done: status 207 in the middle of the answer: 32767 unread bytes dropped"));
   status(&fb); m = reply(&fb); assert(m == 10 && waiting_of() == 0 && pk[8] == 0 && pk[9] == 207);
   readn(&fb, 1); m = reply(&fb); assert(pk[1] == 0x15);
   fujibus_http_body(&fb, ans, 500); /* late: ignored */

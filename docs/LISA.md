@@ -247,7 +247,17 @@ answers of any size go through:
   then ends, finds the bundle short and closes, as its own time-out would have made it do). If the
   Lisa gives up and sends something else, that is answered instead. The end (136) comes when the request has finished and
   the window is drained, and stays. A failure mid-stream drops what is in the window: STATUS says 0
-  waiting, 207 (Lisa Store then finds the bundle short).
+  waiting, 207, and a READ is NAKed. Lisa Store is nearly always in the middle of what its last
+  STATUS said was waiting, so its next READ is NAKed and it says "The download stopped half way."
+- Why a request failed (17 December 2026, after a 267,776-byte bundle stopped at 65% on the owner's
+  Pi 3 over WiFi, and never on a PC): the client logs it at WARN, so it reaches the Pi's kernel log
+  (`[RIPTIDE]` lines; `mac.logsave=30` in `cmdline.txt` saves the log to `aurora68.log` on the SD
+  card every 30 s), two lines: `fuji_http: failed: REASON; N body bytes delivered, M to come`
+  (REASON: `receive failed (error 54)` for a reset, `closed without TLS's close_notify`,
+  `TLS error N`, `HTTP 500`, `nothing sent or received for 30 s`, ...), then the connection's
+  state (TCP state, its error, bytes received, the window, zero windows, RTOs, the pool's free
+  bytes). The responder adds `HTTP done: status 207 in the middle of the answer: N unread bytes
+  dropped`.
 - CLOSE, a new OPEN or an `M:` MOUNT while an answer is still coming cancel its request (the
   responder's `http_cancel`, which the card has); after a MOUNT the `N:` unit says 207. The card asks
   for hurried turns for the request only while its body is coming (the last poll gave bytes): not

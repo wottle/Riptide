@@ -21,6 +21,7 @@
 #                      /huge-close       the same, to the connection's close (close_notify over TLS)
 #                      /bundle           HUGE's first 600,000 bytes, with Content-Length (an install bundle's size)
 #                      /slow             HUGE's first 50,000 bytes, with Content-Length: 40,000, a 4.5 s pause, the rest
+#                      /reset            Content-Length: 50,000, 20,000 of them, then the connection reset (an RST)
 #                      /echo             (POST) the body back
 #                      /missing          404, with a body the client must not hand on
 #                      /redirect         302 to https://peer.lisa.test:8443/hello
@@ -35,6 +36,7 @@
 import os
 import ssl
 import socket
+import struct
 import sys
 import threading
 import time
@@ -109,6 +111,11 @@ def answer(c, method, path, body):
             c.sendall(b'HTTP/1.0 200 OK\r\nContent-Type: application/octet-stream\r\n\r\n' + HUGE)
     elif path in ('/close', '/close-abrupt'):
         c.sendall(b'HTTP/1.0 200 OK\r\nContent-Type: text/plain\r\n\r\n' + CLOSE_BODY)
+    elif path == '/reset':                             # 17 December 2026: an answer cut short by an RST mid-body
+        send_head(c, 200, 'OK', [('Content-Length', '50000'), ('Connection', 'close')])
+        c.sendall(HUGE[:20000])
+        time.sleep(0.5)
+        c.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack('ii', 1, 0))
     elif path == '/echo':
         send_head(c, 200, 'OK', [('Content-Length', str(len(body))), ('Connection', 'close')])
         c.sendall(body)
@@ -159,7 +166,7 @@ def conn(c, path, tls, port):
         testpeer.log(path, 'req %d %s %s host=%s close=%d len=%d' % (
             port, method, target, hdr.get('host', ''), hdr.get('connection', '').lower() == 'close', len(body)))
         answer(c, method, target, body)
-        if tls and target != '/close-abrupt':          # /close-abrupt: TCP closed with no close_notify
+        if tls and target not in ('/close-abrupt', '/reset'):   # TCP closed with no close_notify (/reset: an RST)
             try:
                 c.unwrap()
             except (ssl.SSLError, OSError):

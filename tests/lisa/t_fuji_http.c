@@ -98,8 +98,19 @@ u64 port_micros(void)
 	clock_gettime(CLOCK_MONOTONIC, &ts);
 	return (u64)ts.tv_sec * 1000000u + (u64)(ts.tv_nsec / 1000);
 }
+static char logbuf[8192];                       /* the card's log since log_clear() (17 December 2026) */
+static size_t log_len;
+static void log_clear(void) { log_len = 0; logbuf[0] = 0; }
+static int log_has(const char *s) { return strstr(logbuf, s) != NULL; }
 void port_log(const char *line)
 {
+	size_t n = strlen(line);
+	if (log_len + n + 2 < sizeof logbuf) {
+		memcpy(logbuf + log_len, line, n);
+		log_len += n;
+		logbuf[log_len++] = '\n';
+		logbuf[log_len] = 0;
+	}
 	if (verbose)
 		fprintf(stderr, "riptide: %s\n", line);
 }
@@ -293,8 +304,21 @@ static void run_tests(void)
 	check(r == FUJI_ST_NOTFOUND && got_len == 0, "GET https://peer/missing (404): NOTFOUND, no body");
 	r = fetch("GET", "https://peer.lisa.test:8443/close", NULL, 0);
 	check(r == FUJI_ST_OK && body_is(closed, sizeof closed), "https, a body to the close with close_notify: 12,000 bytes, OK");
+	log_clear();
 	r = fetch("GET", "https://peer.lisa.test:8443/close-abrupt", NULL, 0);
 	check(r == FUJI_ST_NOCONN, "https, a body to the close without close_notify (could be cut short): NOCONN");
+	/* 17 December 2026: a failed request says why in the card's log (at WARN: the Pi's kernel log has it) */
+	check(log_has("fuji_http: failed: closed without TLS's close_notify; 12000 body bytes delivered") &&
+	      log_has("fuji_http: tcp state "), "the log says why: closed without close_notify, 12000 bytes, the connection's state");
+	log_clear();
+	r = fetch("GET", "https://peer.lisa.test:8443/reset", NULL, 0);
+	check(r == FUJI_ST_NOCONN && got_len == 20000 && !memcmp(got, huge, 20000),
+	      "https, an answer reset (RST) after 20,000 of its 50,000 bytes: NOCONN, the 20,000 delivered first");
+	check(log_has("fuji_http: failed: receive failed (error ") &&
+	      log_has("; 20000 body bytes delivered, 30000 to come"), "the log says why: the receive failed (reset), 20000 of 50000");
+	log_clear();
+	r = fetch("GET", "https://peer.lisa.test:8443/no-such-test", NULL, 0);
+	check(r == FUJI_ST_NOCONN && log_has("fuji_http: failed: HTTP 500"), "an answer 500: NOCONN, and the log says HTTP 500");
 	r = fetch("GET", "http://peer.lisa.test:8080/close-abrupt", NULL, 0);
 	check(r == FUJI_ST_OK && body_is(closed, sizeof closed), "plain http, a body to the close: 12,000 bytes, OK");
 	r = fetch("GET", "https://peer.lisa.test:8443/redirect-http", NULL, 0);

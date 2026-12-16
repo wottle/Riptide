@@ -1107,7 +1107,13 @@ void fujibus_http_done(fujibus_t *fb, int status, const uint8_t *data, size_t le
     status = FUJI_ST_NOCONN;
   }
   else if (status != FUJI_ST_OK && !fb->waiting)
-    win_clear(fb); /* cut short while the Lisa was reading: what is left is not to be read as if whole */
+  {
+    /* cut short while the Lisa was reading: what is left is not to be read as if whole. The log says how much the
+       Lisa loses (17 December 2026: its next READ is NAKed, which Lisa Store reports as "stopped half way") */
+    flog(fb, "HTTP done: status %d in the middle of the answer: %u unread bytes dropped", status,
+         (unsigned)(fb->data_len - fb->pos));
+    win_clear(fb);
+  }
   fb->status = status;
   fb->failed = (status != FUJI_ST_OK);
   flog(fb, "HTTP done: status %d, %u bytes waiting", status, (unsigned)(fb->data_len - fb->pos));
