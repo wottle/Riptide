@@ -142,8 +142,9 @@ _Static_assert(sizeof(struct lisacard_files) == LISACARD_EXT_BYTES, "struct lisa
 /* A FujiNet on the Lisa's Serial B, in software (15 December 2026): the host moves Serial B's bytes and the
    M: device's diskette images through this block, the card runs the FujiBus responder and the HTTPS client.
    Big-endian, as the rest of the block.
-   The host keeps the card-owned fields (to_lisa_len, to_card_taken, media_seq, media_op, media_len, media_total,
-   to_lisa[], media[]) as the card left them from one turn to the next: the card reads media_seq back. Each op waits
+   The host keeps the card's M: fields (media_seq, media_op, media_len, media_total, media[]) as the card left them
+   from one turn to the next: the card reads media_seq back. It sets to_lisa_len and to_card_taken to 0 before
+   every turn, so that a turn in which the card does not get to them gives nothing and takes nothing. Each op waits
    for media_ack; if the host never acknowledges one, the card gives up on it after 10 s and sends nothing new until
    it is acknowledged: a BEGIN that arrives while an image is open means "discard the old one". While the card
    waits for an ack its turns carry no bytes for the Lisa (to_lisa_len 0) and take only as many of the host's bytes

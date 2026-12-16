@@ -12,8 +12,9 @@
  *
  * If the host never acknowledges an op (10 s), the op fails and the mount with it; the card sends nothing new
  * until the host acknowledges that op. The host must then treat a new BEGIN while one is open as "discard the
- * old image". The host must keep the card-owned fields (media_seq, media_op, media_len, media_total, media[],
- * to_lisa_len, to_card_taken) as the card left them between turns: the card reads media_seq back.
+ * old image". The host must keep the card's M: fields (media_seq, media_op, media_len, media_total, media[]) as
+ * the card left them between turns: the card reads media_seq back. It sets to_lisa_len and to_card_taken to 0
+ * before every turn (lisacard.h), and each turn here writes both.
  *
  * Waiting inside a media op, each turn also answers LisaTCP's pending exchange and runs its poll, as ltcp_main does
  * (the kernel gives an exchange only a few turns); neither touches the responder or the HTTP client. If the host
