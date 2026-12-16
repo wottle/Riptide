@@ -401,6 +401,7 @@ static int tls_start(struct fuji_http_x *x)
 	memset(t, 0, offsetof(struct fh_tls, buf));
 	x->tls = t;
 	br_ssl_client_init_full(&t->sc, &t->xc, fuji_tas, fuji_tas_n);
+	br_ssl_engine_set_versions(&t->sc.eng, BR_TLS12, BR_TLS12);    /* TLS 1.2 only: nothing older */
 	/* X.509's days count from 1 January of the year 0 (719,528 of them to 1970) */
 	br_x509_minimal_set_time(&t->xc, now / 86400u + 719528u, now % 86400u);
 	br_ssl_engine_set_buffer(&t->sc.eng, t->buf, sizeof t->buf, 1);
