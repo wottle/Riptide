@@ -3,7 +3,8 @@
 Written 14 December 2026. State: the card's program builds for a PC and for the Pi's ARM; on a
 PC it has been tested against a real network interface, and both have run under the Lisa's own
 terminal, the ARM image in Aurora68's kernel on QEMU's model of a Pi 3 (below, "What was
-tested"). It has not run on a Pi.
+tested"). On 15 December 2026 the ARM image, with its FujiNet, ran on a Raspberry Pi 3 over its
+WiFi (below, "The FujiNet on Serial B").
 
 ## What this is
 
@@ -46,7 +47,15 @@ which needs BearSSL 0.6: `sh tools/lisa/get-bearssl.sh` downloads it into `deps/
 kept in the repository; its SHA-256 is checked), or give `BEARSSL=DIR`. The certificate authorities
 the card trusts are made at build time from `CA_BUNDLE` (default `/etc/ssl/certs/ca-certificates.crt`)
 with BearSSL's `brssl` and `tools/lisa/mkta.py` into `build/lisa/fuji_ta.c`; their time is also the
-earliest the card's certificate checks will believe.
+earliest the card's certificate checks will believe. That default is Debian's and Ubuntu's; on macOS
+give `CA_BUNDLE=/etc/ssl/cert.pem` (the system's roots) or Homebrew's
+`$(brew --prefix)/etc/ca-certificates/cert.pem`.
+
+`FUJI=0` (16 December 2026, either build) leaves the FujiNet out: no responder, no HTTP client, no
+BearSSL and no `CA_BUNDLE` (the sources are compiled with `-DCARD_NO_FUJI`, into `build/lisa/host-nofuji`
+and `arm-nofuji`). The card is then the terminal, LisaTCP's provider and Lagoon's file service as
+before; Aurora68 should be told `lisa.serialb=off`, as nothing answers on Serial B. `make -f
+Makefile.lisa check FUJI=0` runs the tests that do not need the FujiNet.
 
 `arm` makes `build/lisa/lisa-net.a68`, the image for the Pi's SD card. It needs:
 
@@ -177,6 +186,39 @@ section 15.3); to the card that is a version-3 block, whose extension holds one 
 uses it through the LisaTCP unit (section 15.4) and no longer shows this card's terminal; the
 terminal's commands are still here for a tool that loads the card with a version-1 block.
 
+## The FujiNet on Serial B
+
+Written 15 December 2026. The owner asked that Lisa Store, LisaFuji and the other Lisa programs that
+talk FujiBus to a FujiNet on Serial B work on Aurora68's Lisa with nothing on the serial port. The
+FujiNet is this card: Aurora68's kernel is the wire (its docs/28-lisa.md, section 61), and the card
+answers as a FujiNet in the turns `ltcp_main()` already has, beside LisaTCP's exchanges.
+
+- `src/lisa/fujibus.c` and `fujibus.h` are the FujiBus responder, the protocol Tim O'Connor's Lisa
+  tools speak to an RS-232 FujiNet: the `N:` network device (OPEN, READ, STATUS, CLOSE over HTTP and
+  HTTPS), the clock and the `M:` device that mounts a diskette image (MOUNT, EJECT, STATUS). They are
+  the owner's own work, contributed from their LisaEm `fuji-media` fork under GPL-2.0-only, and are
+  kept in their imported style (two-space indents) so that the two copies can still be compared; the
+  LisaEm names left in them (the
+  `LISAEM_FUJINET_ALLOW_LOCAL` variable, the stand-in adapter's `lisaem-host`) are that fork's.
+- `src/lisa/fuji_http.c` is the HTTP and HTTPS client the responder asks for: one request at a time on
+  Riptide's sockets, TLS 1.2 only through BearSSL with the anchors built in (above), the host's clock
+  for the certificates' dates, redirects followed to https only, no local or private address by name,
+  literal or redirect (the test build alone allows them, with `FUJI_ALLOW_LOCAL`), and a first request
+  that waits up to 10 s for DHCP to have given a name server.
+- `src/lisa/fuji_card.c` is the glue: each turn it takes the Lisa's bytes from the block, feeds them
+  to the responder, polls the client, and gives back as many of the responder's bytes as the host
+  has room for. The responder's `M:` callbacks are synchronous, so each sends one operation to the
+  host and takes card turns (answering LisaTCP's exchanges meanwhile) until the host acknowledges it,
+  10 s at most. The card asks for turns at once while a request runs, or while bytes wait for the
+  Lisa and the host gave a whole turn's room; not when the host has no room (16 December 2026).
+- The block is `struct lisacard_serial` in `src/lisa/lisacard.h`, in the version-3 block's extension
+  after LisaTCP's exchange: a header of 32 bytes, 512 bytes each way, 2048 for a piece of an image.
+  The file says what the host keeps between turns and what it sets each turn; the result codes of
+  the `M:` operations are its own (`LISACARD_MEDIA_*`), so that the MPL-2.0 kernel uses nothing of
+  the responder's.
+
+With `-DCARD_NO_FUJI` (`FUJI=0`, and always in LisaTCP's native image) none of it is compiled.
+
 ## Limits
 
 - `ping`, `telnet` and `host` use IPv4 only. IPv6 runs in the stack (the interface takes its
@@ -230,7 +272,8 @@ program in the Lisa Office System:
   window, the address by DHCP, `ping` of the PC (4 of 4), the same telnet session, and the Lisa
   shut down with the terminal open.
 
-Not tested: a real Pi, with its WiFi or Ethernet under the card.
+Not tested: a real Pi, with its WiFi or Ethernet under the card (but see the FujiNet's run on a Pi
+3's WiFi, at the end).
 
 With Lagoon (15 December 2026): `sh tests/lisa/files_run.sh LAGOON_DIR`, root, a TAP with the
 PC's end at 192.168.78.1, Lagoon's private Samba on port 4459 and `filesterm.py` in the tool's
@@ -257,5 +300,24 @@ and runs `t_fuji_http.c`, the card's objects with a port of its own and the test
 calls `fuji_http_poll()` and `card_turn()` as the card will: plain and TLS GETs, 100,000 chunked
 bytes, a body to the close, POST, 404, redirects (to a path, a loop, to http://), an untrusted
 certificate, an expired one by `fuji_http_set_time`, cancelling, and the refusal of local and private
-addresses (by name, literal, IPv6 and redirect). All passed, also with `SAN=1`. Not yet run: the
-client in the ARM image (it is linked only once the card's FujiNet calls it).
+addresses (by name, literal, IPv6 and redirect). All passed, also with `SAN=1`. The client in the ARM
+image ran on the Pi 3 (next).
+
+The FujiNet (15 December 2026): `t_fujibus.c` (also built with `-DFB_NO_INET`) and `t_fujibus_media.c`
+test the responder alone, with a stand-in host; `sh tests/lisa/fuji_run.sh`, as root, tests the card's
+FujiNet through the block alone. It builds a card of its own (`build/lisa-fuji`, the test CA as its
+only anchor, `FUJI_ALLOW_LOCAL`), starts `https_peer.py` on a TAP and runs `fujiterm.py`, which plays
+Aurora68's kernel: FujiBus frames into `to_card`, the replies out of `to_lisa`, and the `M:`
+operations acknowledged as the kernel does. Checked: `N:` OPEN, STATUS and READ with only 3 bytes of
+room a turn, an answer with no room at all (it waits, with no hurried turns), more bytes than the card
+can hold while it waits for an acknowledgement, an 800 KB image mounted (BEGIN, DATA..., END), a
+LisaTCP exchange answered during the download, refusals at BEGIN, DATA and END, the FujiNet switched
+off in the middle of a mount, and a block with the FujiNet off left untouched. All four run in `make
+-f Makefile.lisa check` and pass.
+
+With Aurora68 (its docs/28-lisa.md, section 61): `tools/lisa/fujinet-check.sh` in its PC emulator, the
+card as a process on a TAP, LisaFuji's three tests passed and Lisa Store listed 14 programs from
+`https://lisa-feed.wottle.com` with the production card's anchors; and on the owner's Raspberry Pi 3
+over WiFi, the ARM image `lisa-net.a68` in Aurora68's kernel: LisaFuji's tests, Lisa Store's catalog
+and a diskette mounted through `M:`. Not yet run on a Pi: the changes of 16 December 2026 (TLS 1.2
+only, the card's turns when the host has no room).
