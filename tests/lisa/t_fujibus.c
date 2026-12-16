@@ -15,8 +15,8 @@ static int hs(void*c,const char*m,const char*u,const uint8_t*b,size_t n){(void)c
 static void lg(void*c,const char*m){(void)c;printf("  log: %s\n",m);}
 static uint32_t when;
 static uint32_t nowf(void*c){(void)c;return when;}
-static const fujibus_host_t H={hs,lg,0,0,0,0,0,0};
-static const fujibus_host_t HT={hs,lg,0,0,0,0,0,nowf};
+static const fujibus_host_t H={hs,lg,0,0,0,0,0,0,0};
+static const fujibus_host_t HT={hs,lg,0,0,0,0,0,nowf,0};
 static void send_pkt(fujibus_t*fb,uint8_t dev,uint8_t cmd,uint8_t desc,const uint8_t*par,int np,const char*pl,int pln){
   uint8_t p[1100]; int n=6; p[0]=dev;p[1]=cmd;p[4]=0;p[5]=desc; if(np)memcpy(p+6,par,np); n+=np; if(pln)memcpy(p+n,pl,pln); n+=pln;
   p[2]=n&255;p[3]=n>>8; p[4]=fujibus_checksum(p,n);
@@ -100,21 +100,25 @@ int main(void){
   send_pkt(&fb,0x71,0x4F,2,par,2,"N1:HTTP://10.0.0.5/s\0",21);
   fujibus_http_body(&fb,body,50); fujibus_http_done(&fb,207,0,0); drain(&fb,f);
   send_pkt(&fb,0x71,0x43,0,0,0,0,0); n=drain(&fb,f); m=decode(f,n,pk); assert(pk[1]==0x15);
-  /* an N: answer longer than FUJI_N_MAX is not kept whole: the request ends "no connection" (207) */
+  /* a host that does not stream (no http_cancel: it cannot be stopped mid-answer, so the OPEN waits for the whole
+   * answer as it always did) is given a window's worth: one byte more and the request ends "no connection" (207) */
   {
     static uint8_t big[4096]; unsigned k;
     send_pkt(&fb,0x71,0x4F,2,par,2,"N1:HTTP://10.0.0.5/big\0",23);
-    for(k=0;k<FUJI_N_MAX/4096;k++) fujibus_http_body(&fb,big,sizeof big);
-    fujibus_http_body(&fb,big,1); /* one past the cap */
+    for(k=0;k<FUJI_N_WINDOW/4096;k++) fujibus_http_body(&fb,big,sizeof big);
+    fujibus_http_body(&fb,big,FUJI_N_WINDOW%4096);
+    assert(drain(&fb,f)==0); /* full, but the OPEN still waits for the end */
+    fujibus_http_body(&fb,big,1); /* one past the window */
     fujibus_http_body(&fb,big,10); /* later pieces are ignored */
     fujibus_http_done(&fb,1,0,0); drain(&fb,f);
     send_pkt(&fb,0x71,0x53,0,0,0,0,0); n=drain(&fb,f); m=decode(f,n,pk); assert(m==10&&pk[6]==0&&pk[7]==0&&pk[9]==207);
     send_pkt(&fb,0x71,0x43,0,0,0,0,0); drain(&fb,f);
-    /* exactly the cap is kept */
+    /* exactly the window is kept */
     send_pkt(&fb,0x71,0x4F,2,par,2,"N1:HTTP://10.0.0.5/big\0",23);
-    for(k=0;k<FUJI_N_MAX/4096;k++) fujibus_http_body(&fb,big,sizeof big);
+    for(k=0;k<FUJI_N_WINDOW/4096;k++) fujibus_http_body(&fb,big,sizeof big);
+    fujibus_http_body(&fb,big,FUJI_N_WINDOW%4096);
     fujibus_http_done(&fb,1,0,0); drain(&fb,f);
-    send_pkt(&fb,0x71,0x53,0,0,0,0,0); n=drain(&fb,f); m=decode(f,n,pk); assert(m==10&&pk[9]==1&&pk[6]==255&&pk[7]==255); /* kept whole (STATUS shows 65535 at most) */
+    send_pkt(&fb,0x71,0x53,0,0,0,0,0); n=drain(&fb,f); m=decode(f,n,pk); assert(m==10&&pk[9]==1&&(pk[6]|pk[7]<<8)==FUJI_N_WINDOW&&pk[8]==0); /* kept whole */
     send_pkt(&fb,0x71,0x43,0,0,0,0,0); drain(&fb,f);
     /* the next answer starts clean */
     send_pkt(&fb,0x71,0x4F,2,par,2,"N1:HTTP://10.0.0.5/s\0",21);

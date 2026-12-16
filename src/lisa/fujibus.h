@@ -16,6 +16,17 @@
  * answer is handed over as it arrives, with fujibus_http_body(), and the request is then ended
  * with fujibus_http_done(fb, status, NULL, 0).
  *
+ * Riptide (Lisa card), 16 December 2026: N: answers stream, so they may be of any size.  The responder
+ * keeps at most FUJI_N_WINDOW bytes of an answer; a host that has http_cancel asks fujibus_http_room()
+ * how much it may hand over (and leaves the rest with the network, whose window then closes).  The held
+ * reply is sent once the answer is whole or the window is full, whichever comes first, so an answer
+ * that fits the window looks exactly as before.  After that the Lisa reads while the rest arrives:
+ * STATUS says what is in the window now, with byte 2 ("connected") 1 while more may come; a STATUS that
+ * would say "0 waiting" while more may come is held until bytes (or the end) arrive, because Lisa
+ * Store (and FujiNet programs like it) take "0 waiting" as the end.  The end (136) comes only once the
+ * request has finished and the window is drained; a failure mid-stream drops what is in the window
+ * and STATUS says 207.  A host without http_cancel is given the window and no more (207 beyond it).
+ *
  * Riptide (Lisa card), 15 December 2026: the M: device now streams.  The image is not kept here:
  * the host's media_begin / media_data / media_end see it as it arrives (the card has no room
  * for a second copy beside its network stack).  The freestanding build (the card's ARM image)
@@ -78,6 +89,11 @@ typedef struct
   /* Optional: seconds since 1970-01-01 UTC for the clock device (0x45).  NULL on a hosted build
    * means the C library's clock (local time); NULL on the freestanding build means 1970. */
   uint32_t (*now)(void *ctx);
+  /* Optional, and what makes N: answers stream (16 December 2026): stop the request begun by http_start
+   * now, synchronously, so that no fujibus_http_body / fujibus_http_done comes for it afterwards.  The
+   * responder calls it when the Lisa CLOSEs or OPENs again, or MOUNTs, while an N: answer is still coming.
+   * A host that has it must not hand over more than fujibus_http_room() allows. */
+  void (*http_cancel)(void *ctx);
 } fujibus_host_t;
 
 /* ---- M: (media) device, device byte 0x6D ------------------------------------------
@@ -94,7 +110,10 @@ typedef struct
  * SHA-256, and streamed to the host's media_begin / media_data / media_end. */
 #define FUJIBUS_DEV_MEDIA 0x6D
 #define FUJI_MEDIA_MAX (1024 * 1024)
-#define FUJI_N_MAX (128 * 1024) /* longest N: answer (or POST body) kept: the card's pool is shared with its TCP stack */
+#define FUJI_N_MAX (128 * 1024) /* longest POST/PUT body kept (the Lisa WRITEs it whole before it is sent) */
+/* most bytes of an N: answer held at once (16 December 2026).  The card's pool is shared with its TCP stack and
+ * TLS; and STATUS's count stays below 32768 for programs that read it as a 16-bit integer. */
+#define FUJI_N_WINDOW 32767
 
 #define FUJI_MOUNT_STARTED 0
 #define FUJI_MOUNT_DISK_PRESENT 1
@@ -137,12 +156,12 @@ struct fujibus
 
   /* N1: network unit */
   int is_open, failed, waiting; /* waiting: an HTTP request is in flight */
-  uint8_t *data;
-  size_t data_len, pos;
-  uint8_t *acc; /* an N: answer's body as it arrives (fujibus_http_body) */
-  size_t acc_len, acc_cap;
+  uint8_t *data; /* the answer's window: bytes pos..data_len are the Lisa's to READ (at most FUJI_N_WINDOW) */
+  size_t data_len, pos, data_cap;
+  int n_busy; /* an N: request is in flight: the host still owes fujibus_http_done (16 December 2026) */
+  int status_held; /* a STATUS that would have said "0 waiting" while more may come: answered when bytes come */
   int post_bad; /* a POST/PUT body outgrew FUJI_N_MAX or memory: the request answers 207 unsent */
-  int acc_bad; /* the answer outgrew FUJI_N_MAX or memory: http_done reports 207 */
+  int acc_bad; /* the answer outgrew the window (a host that ignored the room) or memory: it ends 207 */
   int status;
   char method[8];
   int chan; /* 0 body, 4 post data */
@@ -180,8 +199,14 @@ void fujibus_rx_byte(fujibus_t *fb, uint8_t b);
 int fujibus_tx_pop(fujibus_t *fb);
 
 /* A piece of the answer's body, in order.  Call it any number of times between http_start and
- * fujibus_http_done(). */
+ * fujibus_http_done().  For an N: answer n must be no more than fujibus_http_room() said. */
 void fujibus_http_body(fujibus_t *fb, const uint8_t *p, size_t n);
+
+/* How many body bytes fujibus_http_body may be given now (16 December 2026): what the N: window has room for
+ * (0 while it is full: the host should then leave the rest with the network until the Lisa READs), or
+ * (size_t)-1 when no N: answer is being collected (an M: download is streamed on to the host as it comes;
+ * with nothing in flight pieces are dropped). */
+size_t fujibus_http_room(const fujibus_t *fb);
 
 /* Host finished the request begun via http_start.  status is FUJI_ST_*.  The body came through
  * fujibus_http_body(), so data is normally NULL; a host that has the whole body in hand may still

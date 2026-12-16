@@ -31,7 +31,7 @@ static int mdata(void *c, const uint8_t *p, size_t n)
 static int mend(void *c, int ok)
 { (void)c; ends++; end_ok = ok; if (ok && !end_rc) disk = 1; return ok ? end_rc : 0; }
 static int ej(void *c) { (void)c; ejects++; if (!eject_rc) disk = 0; return eject_rc; }
-static const fujibus_host_t H = {hs, lg, dp, mbegin, mdata, mend, ej, 0};
+static const fujibus_host_t H = {hs, lg, dp, mbegin, mdata, mend, ej, 0, 0};
 
 /* ---- wire helpers (same framing as fujibus_test.c) ---- */
 static void send_pkt(fujibus_t *fb, uint8_t dev, uint8_t cmd, const char *pl, int pln)
@@ -279,7 +279,7 @@ int main(int argc, char **argv)
   state(&fb, 3, 5, 0); assert(ends == 1 && end_ok == 0);
 
   /* host without media support: result 5 */
-  { static const fujibus_host_t H0 = {hs, lg, 0, 0, 0, 0, 0, 0}; fujibus_t f0; fujibus_init(&f0, &H0, 0);
+  { static const fujibus_host_t H0 = {hs, lg, 0, 0, 0, 0, 0, 0, 0}; fujibus_t f0; fujibus_init(&f0, &H0, 0);
     assert(result(mount(&f0, "dc42", "", U)) == 5); fujibus_free(&f0); }
 
   /* a real image, if one was given */

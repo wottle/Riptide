@@ -128,6 +128,8 @@ ifneq ($(FUJI),0)
 	$(BUILD)/t_fujibus_ni
 	$(HOSTCC) -std=gnu99 -Wall -Wextra -fsanitize=address,undefined -g -Isrc/lisa -o $(BUILD)/t_fujibus_media tests/lisa/t_fujibus_media.c src/lisa/fujibus.c
 	$(BUILD)/t_fujibus_media
+	$(HOSTCC) -std=gnu99 -Wall -Wextra -fsanitize=address,undefined -g -Isrc/lisa -o $(BUILD)/t_fujibus_stream tests/lisa/t_fujibus_stream.c src/lisa/fujibus.c
+	$(BUILD)/t_fujibus_stream
 	sh tests/lisa/fuji_http_run.sh
 	sh tests/lisa/fuji_run.sh
 endif

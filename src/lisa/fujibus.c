@@ -297,13 +297,68 @@ static void send_reply(fujibus_t *fb, uint8_t dev, uint8_t cmd, const uint8_t *p
 
 /* ---- helpers ------------------------------------------------------------- */
 
-static void reset_unit(fujibus_t *fb)
+/* The N: answer's window is emptied (and given back). */
+static void win_clear(fujibus_t *fb)
 {
   FB_FREE(fb->data);
+  fb->data = NULL;
+  fb->data_len = fb->pos = fb->data_cap = 0;
+}
+
+/* An N: answer still coming is stopped: the host cancels its request (no more pieces come for it). */
+static void n_cancel(fujibus_t *fb)
+{
+  if (!fb->n_busy)
+    return;
+  fb->n_busy = 0;
+  fb->waiting = 0;
+  fb->deferred_kind = 0;
+  fb->status_held = 0;
+  if (fb->host && fb->host->http_cancel)
+    fb->host->http_cancel(fb->ctx);
+}
+
+/* n more bytes of the answer into the window: 0, or -1 if they do not fit (or no memory) */
+static int win_put(fujibus_t *fb, const uint8_t *p, size_t n)
+{
+  size_t have = fb->data_len - fb->pos;
+  if (n > FUJI_N_WINDOW - have)
+    return -1;
+  if (fb->data_len + n > fb->data_cap)
+  {
+    if (fb->pos) /* the bytes already read make room */
+    {
+      memmove(fb->data, fb->data + fb->pos, have);
+      fb->data_len = have;
+      fb->pos = 0;
+    }
+    if (fb->data_len + n > fb->data_cap)
+    {
+      size_t cap = fb->data_cap ? fb->data_cap : 4096;
+      uint8_t *np;
+      while (cap < fb->data_len + n)
+        cap *= 2;
+      if (cap > FUJI_N_WINDOW)
+        cap = FUJI_N_WINDOW;
+      np = (uint8_t *)FB_REALLOC(fb->data, fb->data_len, cap);
+      if (!np)
+        return -1;
+      fb->data = np;
+      fb->data_cap = cap;
+    }
+  }
+  memcpy(fb->data + fb->data_len, p, n);
+  fb->data_len += n;
+  return 0;
+}
+
+static void reset_unit(fujibus_t *fb)
+{
+  n_cancel(fb);
+  win_clear(fb);
   FB_FREE(fb->post);
-  FB_FREE(fb->acc);
-  fb->data = fb->post = fb->acc = NULL;
-  fb->data_len = fb->pos = fb->post_len = fb->acc_len = fb->acc_cap = 0;
+  fb->post = NULL;
+  fb->post_len = 0;
   fb->acc_bad = fb->post_bad = 0;
   fb->is_open = fb->failed = fb->waiting = 0;
   fb->status = 0;
@@ -832,6 +887,14 @@ static void media_mount(fujibus_t *fb, const uint8_t *pl, size_t plen)
   if (disk_in(fb))
     return media_reply(fb, FUJI_MOUNT_DISK_PRESENT);
 
+  if (fb->n_busy) /* an N: answer still coming gives up the HTTP slot, as a mount gives it up to an N: OPEN */
+  {
+    flog(fb, "M: MOUNT stops the N: answer still coming (the N: unit then says 207)");
+    n_cancel(fb);
+    win_clear(fb);
+    fb->status = FUJI_ST_NOCONN;
+    fb->failed = 1;
+  }
   strcpy(fb->media_sha, sha);
   media_file_name(url, fb->media_name, sizeof fb->media_name);
   fb->media_size = 0;
@@ -892,8 +955,7 @@ static int begin_http(fujibus_t *fb, const char *method, int kind)
   if (fb->post_bad) /* the body to send was too long to keep */
   {
     flog(fb, "POST/PUT body was too long: not sent, answering status 207");
-    fb->data = NULL;
-    fb->data_len = fb->pos = 0;
+    win_clear(fb);
     fb->status = FUJI_ST_NOCONN;
     fb->failed = 1;
     return 0;
@@ -902,8 +964,7 @@ static int begin_http(fujibus_t *fb, const char *method, int kind)
   if (!parse_url(url, host, sizeof host, &path))
   {
     flog(fb, "only HTTP and HTTPS are handled; answering status 207");
-    fb->data = NULL;
-    fb->data_len = fb->pos = 0;
+    win_clear(fb);
     fb->status = FUJI_ST_NOCONN;
     fb->failed = 1;
     return 0;
@@ -915,8 +976,7 @@ static int begin_http(fujibus_t *fb, const char *method, int kind)
         ((hl == 9 && strncmp(h, "127.0.0.1", 9) == 0) || (hl == 9 && strncasecmp(h, "localhost", 9) == 0)))
     {
       web_config(fb);
-      fb->data = NULL;
-      fb->data_len = fb->pos = 0;
+      win_clear(fb);
       fb->status = FUJI_ST_OK;
       fb->failed = 0;
       return 0;
@@ -925,22 +985,21 @@ static int begin_http(fujibus_t *fb, const char *method, int kind)
   if (!fb->allow_local && fujibus_host_is_local(host))
   {
     flog(fb, "refusing %s: local or private address (set LISAEM_FUJINET_ALLOW_LOCAL=1 to allow)", host);
-    fb->data = NULL;
-    fb->data_len = fb->pos = 0;
+    win_clear(fb);
     fb->status = FUJI_ST_NOCONN;
     fb->failed = 1;
     return 0;
   }
-  FB_FREE(fb->acc);
-  fb->acc = NULL;
-  fb->acc_len = fb->acc_cap = 0;
+  win_clear(fb);
   fb->acc_bad = 0;
   fb->waiting = 1;
+  fb->n_busy = 1;
   fb->deferred_kind = kind;
   if (!fb->host || !fb->host->http_start ||
       fb->host->http_start(fb->ctx, method, url, fb->post, fb->post_len) != 0)
   {
     fb->waiting = 0;
+    fb->n_busy = 0;
     fb->deferred_kind = 0;
     flog(fb, "could not start the HTTP request; answering status 207");
     fb->status = FUJI_ST_NOCONN;
@@ -956,66 +1015,66 @@ static void send_status(fujibus_t *fb)
   int st = fb->status;
   uint8_t p[4];
   size_t w = left > 65535 ? 65535 : left;
-  if (fb->is_open && left == 0 && st == FUJI_ST_OK)
-    st = FUJI_ST_EOF;
+  if (fb->is_open && left == 0 && st == FUJI_ST_OK && !fb->n_busy)
+    st = FUJI_ST_EOF; /* the end: the request is over and everything has been read */
   p[0] = w & 0xFF;
   p[1] = (w >> 8) & 0xFF;
-  p[2] = 0;
+  p[2] = fb->n_busy ? 1 : 0; /* connected: more may come */
   p[3] = (uint8_t)st;
-  flog(fb, "STATUS -> %u waiting, status %d", (unsigned)w, st);
+  flog(fb, "STATUS -> %u waiting, connected %d, status %d", (unsigned)w, p[2], st);
   send_reply(fb, 0x71, ACK, p, 4);
+}
+
+/* The reply held back for the OPEN (kind 1) or a POST/PUT's first STATUS (kind 2), now. */
+static void send_deferred(fujibus_t *fb)
+{
+  int kind = fb->deferred_kind;
+  fb->waiting = 0;
+  fb->deferred_kind = 0;
+  if (kind == 1)
+    send_reply(fb, 0x71, ACK, NULL, 0); /* the OPEN reply */
+  else if (kind == 2)
+    send_status(fb); /* the first STATUS after a POST/PUT */
+}
+
+size_t fujibus_http_room(const fujibus_t *fb)
+{
+  if (!fb->n_busy || fb->acc_bad)
+    return (size_t)-1; /* an M: download (streamed to the host), or pieces that are dropped */
+  return FUJI_N_WINDOW - (fb->data_len - fb->pos);
 }
 
 void fujibus_http_body(fujibus_t *fb, const uint8_t *p, size_t n)
 {
   if (!n)
     return;
-  if (fb->media_busy && !fb->waiting)
+  if (fb->media_busy && !fb->n_busy)
   {
     media_body(fb, p, n);
     return;
   }
-  if (!fb->waiting)
+  if (!fb->n_busy || fb->acc_bad)
     return;
-  if (fb->acc_bad)
-    return;
-  if (n > FUJI_N_MAX - fb->acc_len) /* too long for the card's pool: done() answers "no connection" */
+  if (win_put(fb, p, n) != 0) /* more than the window (a host that ignored the room), or no memory: a hole would
+                                 corrupt the answer, so it ends "no connection" */
   {
-    flog(fb, "N: answer longer than %u bytes: dropped", (unsigned)FUJI_N_MAX);
-    FB_FREE(fb->acc);
-    fb->acc = NULL;
-    fb->acc_len = fb->acc_cap = 0;
+    flog(fb, "N: %u bytes do not fit the %u-byte window: the answer is dropped", (unsigned)n, (unsigned)FUJI_N_WINDOW);
+    win_clear(fb);
     fb->acc_bad = 1;
     return;
   }
-  if (fb->acc_len + n > fb->acc_cap) /* an N: answer is kept whole, as the Lisa reads it in pieces later */
+  if (fb->waiting && fb->data_len - fb->pos == FUJI_N_WINDOW && fb->host->http_cancel)
+    send_deferred(fb); /* the window is full: the Lisa reads while the rest comes */
+  else if (fb->status_held)
   {
-    size_t cap = fb->acc_cap ? fb->acc_cap : 4096;
-    uint8_t *np;
-    while (cap < fb->acc_len + n)
-      cap *= 2;
-    if (cap > FUJI_N_MAX)
-      cap = FUJI_N_MAX;
-    np = (uint8_t *)FB_REALLOC(fb->acc, fb->acc_cap, cap);
-    if (!np) /* out of memory: a hole would corrupt the answer, so drop it all */
-    {
-      FB_FREE(fb->acc);
-      fb->acc = NULL;
-      fb->acc_len = fb->acc_cap = 0;
-      fb->acc_bad = 1;
-      return;
-    }
-    fb->acc = np;
-    fb->acc_cap = cap;
+    fb->status_held = 0;
+    send_status(fb);
   }
-  memcpy(fb->acc + fb->acc_len, p, n);
-  fb->acc_len += n;
 }
 
 void fujibus_http_done(fujibus_t *fb, int status, const uint8_t *data, size_t len)
 {
-  int kind;
-  if (fb->media_busy && !fb->waiting)
+  if (fb->media_busy && !fb->n_busy)
   {
     if (data && len && status == FUJI_ST_OK)
       media_body(fb, data, len); /* a host that has the whole body in hand */
@@ -1023,47 +1082,42 @@ void fujibus_http_done(fujibus_t *fb, int status, const uint8_t *data, size_t le
       media_done(fb, status);
     return;
   }
-  if (!fb->waiting)
+  if (!fb->n_busy)
     return;
-  kind = fb->deferred_kind;
-  fb->waiting = 0;
-  fb->deferred_kind = 0;
-  FB_FREE(fb->data);
-  fb->data = NULL;
-  fb->data_len = fb->pos = 0;
-  if (data && len)
+  fb->n_busy = 0;
+  if (data && len && fb->waiting)
   {
-    FB_FREE(fb->acc);
-    fb->acc = NULL;
-    fb->acc_len = fb->acc_cap = 0;
-    fb->data = (uint8_t *)FB_MALLOC(len);
-    if (fb->data)
+    uint8_t *np = (uint8_t *)FB_MALLOC(len); /* a host that has the whole body in hand: used instead of any pieces */
+    win_clear(fb);
+    if (np)
     {
-      memcpy(fb->data, data, len);
-      fb->data_len = len;
+      memcpy(np, data, len);
+      fb->data = np;
+      fb->data_len = fb->data_cap = len;
     }
     else
       status = FUJI_ST_NOCONN;
   }
-  else if (fb->acc_bad)
+  else if (data && len && status == FUJI_ST_OK && !fb->acc_bad && win_put(fb, data, len) != 0)
+    fb->acc_bad = 1; /* the rest of an answer already streaming, and it does not fit */
+  if (fb->acc_bad)
   {
     fb->acc_bad = 0;
+    win_clear(fb);
     status = FUJI_ST_NOCONN;
   }
-  else if (fb->acc)
-  {
-    fb->data = fb->acc; /* the pieces fujibus_http_body() kept */
-    fb->data_len = fb->acc_len;
-    fb->acc = NULL;
-    fb->acc_len = fb->acc_cap = 0;
-  }
+  else if (status != FUJI_ST_OK && !fb->waiting)
+    win_clear(fb); /* cut short while the Lisa was reading: what is left is not to be read as if whole */
   fb->status = status;
   fb->failed = (status != FUJI_ST_OK);
-  flog(fb, "HTTP done: status %d, %u bytes", status, (unsigned)fb->data_len);
-  if (kind == 1)
-    send_reply(fb, 0x71, ACK, NULL, 0); /* the OPEN reply */
-  else if (kind == 2)
-    send_status(fb); /* the first STATUS after a POST/PUT */
+  flog(fb, "HTTP done: status %d, %u bytes waiting", status, (unsigned)(fb->data_len - fb->pos));
+  if (fb->waiting)
+    send_deferred(fb);
+  else if (fb->status_held)
+  {
+    fb->status_held = 0;
+    send_status(fb);
+  }
 }
 
 /* ---- the clock device (0x45) ---------------------------------------------- */
@@ -1143,6 +1197,11 @@ static void handle(fujibus_t *fb, const uint8_t *pkt, size_t n)
     return;
   }
   flog(fb, "<- dev %02X cmd %02X desc %02X, %u bytes", dev, cmd, desc, (unsigned)n);
+  if (fb->status_held) /* the Lisa gave up waiting for it: this packet is answered instead */
+  {
+    flog(fb, "the held STATUS is dropped: the Lisa spoke again");
+    fb->status_held = 0;
+  }
   npar = FIELD_BYTES[desc & 7];
   if ((size_t)(6 + npar) > n)
     return;
@@ -1253,7 +1312,12 @@ static void handle(fujibus_t *fb, const uint8_t *pkt, size_t n)
       {
         fb->pending_txn = 0;
         if (begin_http(fb, fb->method, 2))
-          return; /* reply deferred until the host finishes */
+          return; /* reply deferred until the host finishes (or the window fills) */
+      }
+      if (fb->n_busy && fb->data_len == fb->pos)
+      {
+        fb->status_held = 1; /* "0 waiting" would read as the end: answered when bytes (or the end) come */
+        return;
       }
       send_status(fb);
       return;
@@ -1275,6 +1339,8 @@ static void handle(fujibus_t *fb, const uint8_t *pkt, size_t n)
       }
       send_reply(fb, dev, ACK, fb->data + fb->pos, want);
       fb->pos += want;
+      if (fb->pos == fb->data_len)
+        fb->pos = fb->data_len = 0; /* all read: the window starts again at its beginning */
       return;
     }
     case 0x57: /* WRITE */
@@ -1368,10 +1434,9 @@ void fujibus_init(fujibus_t *fb, const fujibus_host_t *host, void *ctx)
 
 void fujibus_free(fujibus_t *fb)
 {
-  FB_FREE(fb->acc);
-  FB_FREE(fb->data);
+  win_clear(fb);
   FB_FREE(fb->post);
-  fb->data = fb->post = NULL;
+  fb->post = NULL;
 }
 
 void fujibus_rx_byte(fujibus_t *fb, uint8_t b)
