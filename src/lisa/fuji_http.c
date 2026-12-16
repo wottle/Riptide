@@ -7,7 +7,9 @@
  * connection to each address that may be reached in turn (a non-blocking connect), then the request out
  * and the answer in, through BearSSL's engine for https (the approach of Aurora68's browser,
  * mac/browser/engine/http.c, GPL-2.0-only as this is). The answer's head is read whole (up to 4 KiB);
- * its body goes to on_body as it comes, taken out of its chunks when it is chunked.
+ * its body goes to on_body as it comes, taken out of its chunks when it is chunked, and never more of it in
+ * one poll than fuji_http_poll_max allows (16 December 2026): the rest waits in BearSSL's buffer (not
+ * acknowledged) or the socket (not received), so that the server waits for the Lisa's reading.
  *
  * Memory: the struct fuji_http is the caller's; while a request runs it has one block of about 8 KiB
  * from the pool (the URLs, the answer's head, a receive buffer), the request's head and a copy of its
@@ -69,6 +71,9 @@ struct fuji_http_x {
 	u32 left;                                   /* BODY_LENGTH: bytes to come; chunked: of this chunk */
 	u32 line;                                   /* a chunked body's trailer: this line's length */
 	u32 head_len;
+	size_t budget;                              /* body bytes on_body may still be given in this poll */
+	u8 held;                                    /* this poll stopped at the budget: the body waits for room */
+	u32 rx_at, rx_n;                            /* plain http: bytes received and not yet fed (rx[rx_at..]) */
 	char location[FUJI_HTTP_URL_MAX];
 	u8 head[FH_HEAD_MAX];
 	u8 rx[FH_RX];
@@ -574,10 +579,12 @@ static int chunk_byte(struct fuji_http *h, u8 c)
 	return 1;
 }
 
-/* what the connection brought, in order: 1 if the request is over (or no longer this one) */
-static int feed(struct fuji_http *h, const u8 *p, u32 n)
+/* what the connection brought, in order, as far as the budget allows: 1 if the request is over (or no longer
+   this one); else *used says how many bytes were taken (fewer than n only when the budget ran out) */
+static int feed(struct fuji_http *h, const u8 *p, u32 n, u32 *used)
 {
 	struct fuji_http_x *x = h->x;
+	u32 n0 = n;
 	while (n) {
 		if (!x->in_body) {                      /* the head, to its empty line */
 			while (n) {
@@ -594,15 +601,24 @@ static int feed(struct fuji_http *h, const u8 *p, u32 n)
 				return 1;
 			continue;
 		}
-		if (x->mode == BODY_CLOSE)
-			return give(h, p, n);
-		if (x->mode == BODY_LENGTH || x->ch_state == CH_DATA) {
-			u32 k = n < x->left ? n : x->left;
+		if (x->mode == BODY_CLOSE || x->mode == BODY_LENGTH || x->ch_state == CH_DATA) {
+			u32 k = n;
+			if (x->mode != BODY_CLOSE && k > x->left)
+				k = x->left;
+			if (k > x->budget)
+				k = (u32)x->budget;
+			if (!k) {                           /* no room for the body: the rest waits */
+				x->held = 1;
+				break;
+			}
+			x->budget -= k;
 			if (give(h, p, k))
 				return 1;
-			x->left -= k;
 			p += k;
 			n -= k;
+			if (x->mode == BODY_CLOSE)
+				continue;
+			x->left -= k;
 			if (x->left)
 				continue;
 			if (x->mode == BODY_LENGTH) {
@@ -616,6 +632,7 @@ static int feed(struct fuji_http *h, const u8 *p, u32 n)
 		if (chunk_byte(h, *p++))
 			return 1;
 	}
+	*used = n0 - n;
 	return 0;
 }
 
@@ -710,7 +727,23 @@ static void io_plain(struct fuji_http *h)
 		x->mark = rt_now_ms();
 	}
 	for (rounds = 0; rounds < 16; rounds++) {
-		r = net_recv(x, x->rx, sizeof x->rx);
+		u32 used, want = sizeof x->rx;
+		if (x->rx_n) {                          /* what an earlier receive left: first */
+			if (feed(h, x->rx + x->rx_at, x->rx_n, &used))
+				return;
+			x->rx_at += used;
+			x->rx_n -= used;
+			if (x->rx_n)
+				return;                         /* no room for more of the body */
+			continue;
+		}
+		if (x->in_body && x->budget < want) /* no more than there is room for (framing may leave a little behind) */
+			want = (u32)x->budget;
+		if (!want) {
+			x->held = 1;
+			return;
+		}
+		r = net_recv(x, x->rx, want);
 		if (r == 0)
 			return;
 		if (r == -1) {
@@ -722,8 +755,8 @@ static void io_plain(struct fuji_http *h)
 			return;
 		}
 		x->mark = rt_now_ms();
-		if (feed(h, x->rx, (u32)r))
-			return;
+		x->rx_at = 0;
+		x->rx_n = (u32)r;
 	}
 }
 
@@ -748,15 +781,20 @@ static void io_tls(struct fuji_http *h)
 			return;
 		}
 		if (st & BR_SSL_RECVAPP) {              /* copied out first: on_body may end the request */
+			u32 used;
 			b = br_ssl_engine_recvapp_buf(e, &len);
 			if (len > sizeof x->rx)
 				len = sizeof x->rx;
 			memcpy(x->rx, b, len);
-			br_ssl_engine_recvapp_ack(e, len);
-			x->mark = rt_now_ms();
-			if (feed(h, x->rx, (u32)len))
+			if (feed(h, x->rx, (u32)len, &used))
 				return;
-			continue;
+			if (used) {                         /* only what was taken: the rest stays in BearSSL's buffer */
+				br_ssl_engine_recvapp_ack(e, used);
+				x->mark = rt_now_ms();
+			}
+			if (used == len)
+				continue;
+			/* no room for more of the body: BearSSL reads no further record until this is taken */
 		}
 		if (st & BR_SSL_SENDREC) {
 			b = br_ssl_engine_sendrec_buf(e, &len);
@@ -859,7 +897,9 @@ int fuji_http_start(struct fuji_http *h, const char *method, const char *url, co
 	return 0;
 }
 
-void fuji_http_poll(struct fuji_http *h)
+void fuji_http_poll(struct fuji_http *h) { fuji_http_poll_max(h, (size_t)-1); }
+
+void fuji_http_poll_max(struct fuji_http *h, size_t max)
 {
 	struct fuji_http_x *x;
 	int e;
@@ -887,7 +927,7 @@ void fuji_http_poll(struct fuji_http *h)
 			if (rt_api_getpeername(&ctx, x->fd, &sa, &alen) >= 0) {
 				connected(h);
 				if (h->state == FH_IO)
-					fuji_http_poll(h);
+					fuji_http_poll_max(h, max);
 				return;
 			}
 			e = 1;
@@ -898,11 +938,17 @@ void fuji_http_poll(struct fuji_http *h)
 		}
 		return;
 	case FH_IO:
+		x->budget = max;
+		x->held = 0;
 		if (x->https)
 			io_tls(h);
 		else
 			io_plain(h);
-		if (h->state == FH_IO && h->x == x && rt_now_ms() - x->mark >= FH_IDLE_MS)
+		if (h->state != FH_IO || h->x != x)
+			return;
+		if (x->held)                            /* waiting for room, not for the server: not idle */
+			x->mark = rt_now_ms();
+		else if (rt_now_ms() - x->mark >= FH_IDLE_MS)
 			finish(h, FUJI_ST_NOCONN);
 		return;
 	}

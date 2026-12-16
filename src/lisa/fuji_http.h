@@ -54,6 +54,13 @@ int  fuji_http_start(struct fuji_http *h, const char *method, const char *url, c
 /* Does what can be done without waiting: call it every card turn. on_body and on_done are called from
    here; either may cancel the request or (on_done) start the next. */
 void fuji_http_poll(struct fuji_http *h);
+/* fuji_http_poll with a delivery limit (16 December 2026): on_body is given at most max bytes in all during
+   this call. What it cannot take stays with the connection: over TLS in BearSSL's record buffer (not
+   acknowledged), over plain TCP in the socket (no more is received than the limit, besides a receive
+   buffer's leftovers of the head or a chunk's framing), so the TCP window closes and the server waits.
+   While the body is held back like this the idle limit does not run. fuji_http_poll(h) is
+   fuji_http_poll_max(h, (size_t)-1). */
+void fuji_http_poll_max(struct fuji_http *h, size_t max);
 /* 1 while a request runs (until its on_done has been called). */
 int  fuji_http_busy(const struct fuji_http *h);
 /* The request ends at once and quietly: no more on_body or on_done for it. Safe when idle or done. */

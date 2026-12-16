@@ -120,10 +120,22 @@ static u8 *got;
 static size_t got_len, got_room;
 static int done_calls, done_status, body_calls, cancel_after_body;
 
+/* a consumer with a window, as the card's responder (16 December 2026): fuji_http_poll_max is given its room */
+static int limited;
+static size_t lim_room, lim_over, win_held, win_most;
+
 static void on_body(void *ctx, const uint8_t *p, size_t n)
 {
 	(void)ctx;
 	body_calls++;
+	if (limited) {
+		if (n > lim_room)
+			lim_over++;
+		lim_room -= n < lim_room ? n : lim_room;
+		win_held += n;
+		if (win_held > win_most)
+			win_most = win_held;
+	}
 	if (got_len + n > got_room) {
 		got_room = (got_len + n) * 2;
 		got = realloc(got, got_room);
@@ -178,10 +190,50 @@ static int fetch(const char *method, const char *url, const u8 *body, size_t len
 }
 static int body_is(const void *want, size_t n) { return got_len == n && !memcmp(got, want, n); }
 
+/* one request read through a window of `window` bytes that drains `per_ms` bytes a millisecond, after a pause of
+   pause_ms (with the window full) once `pause_at` bytes have come; each poll may give no more than the room */
+static int fetch_window(const char *url, size_t window, size_t per_ms, size_t pause_at, u32 pause_ms)
+{
+	u32 t0 = rt_now_ms(), last = t0, paused_at = 0;
+	int paused = 0;
+	got_len = 0;
+	done_calls = body_calls = 0;
+	done_status = -1;
+	lim_over = win_held = win_most = 0;
+	limited = 1;
+	if (fuji_http_start(&h, "GET", url, NULL, 0, on_body, on_done, NULL) != 0) {
+		limited = 0;
+		return -2;
+	}
+	while (!done_calls && rt_now_ms() - t0 < 180000) {
+		u32 now = rt_now_ms();
+		size_t k = (size_t)(now - last) * per_ms;
+		if (!paused && pause_ms && got_len >= pause_at) {
+			paused = 1;
+			paused_at = now;
+		}
+		if (paused == 1 && now - paused_at >= pause_ms)
+			paused = 2;
+		if (paused != 1)
+			win_held -= k < win_held ? k : win_held;
+		last = now;
+		lim_room = window - win_held;
+		fuji_http_poll_max(&h, lim_room);
+		card_turn();
+	}
+	limited = 0;
+	if (verbose)
+		printf("     GET %s: status %d, %lu bytes, %u ms, most held %lu\n", url, done_status, (unsigned long)got_len,
+		       (unsigned)(rt_now_ms() - t0), (unsigned long)win_most);
+	turns_ms(20);
+	return done_calls == 1 ? done_status : -1;
+}
+
 static void run_tests(void)
 {
 	struct rt_dhcp_info di;
 	static u8 big[100000], post[300], closed[12000], post_big[40000];
+	static u8 huge[2 * 1024 * 1024];
 	u32 t0 = rt_now_ms();
 	size_t i;
 	int r;
@@ -194,6 +246,8 @@ static void run_tests(void)
 		post_big[i] = (u8)(i * 13 + (i >> 9));
 	for (i = 0; i < sizeof closed; i++)
 		closed[i] = (u8)"closed body\n"[i % 12];
+	for (i = 0; i < sizeof huge; i++)
+		huge[i] = (u8)((i * 131 + (i >> 11)) & 255);
 
 	/* an address first, from the peer's DHCP server */
 	memset(&di, 0, sizeof di);
@@ -249,6 +303,31 @@ static void run_tests(void)
 	check(r == FUJI_ST_NOCONN && got_len == 0, "a redirect loop: NOCONN after 5");
 	r = fetch("GET", "http://nowhere.lisa.test:8080/hello", NULL, 0);
 	check(r == FUJI_ST_NOCONN, "a name that does not exist: NOCONN");
+
+	/* a delivery limit (16 December 2026): 2 MiB through a 32 KiB window, each poll giving no more than its room */
+	r = fetch_window("https://peer.lisa.test:8443/huge", 32767, 2048, 300000, 32000);
+	check(r == FUJI_ST_OK && body_is(huge, sizeof huge) && !lim_over && win_most <= 32767,
+	      "https, 2 MiB with Content-Length through a 32 KiB window, a 32 s pause (longer than the idle limit): exact");
+	r = fetch_window("http://peer.lisa.test:8080/huge", 32767, 2048, 0, 0);
+	check(r == FUJI_ST_OK && body_is(huge, sizeof huge) && !lim_over && win_most <= 32767,
+	      "http, 2 MiB with Content-Length through a 32 KiB window: exact, never more than the room");
+	r = fetch_window("https://peer.lisa.test:8443/huge-chunked", 32767, 2048, 1000000, 3000);
+	check(r == FUJI_ST_OK && body_is(huge, sizeof huge) && !lim_over && win_most <= 32767,
+	      "https, 2 MiB chunked through a 32 KiB window, a 3 s pause: exact");
+	r = fetch_window("http://peer.lisa.test:8080/huge-chunked", 32767, 2048, 0, 0);
+	check(r == FUJI_ST_OK && body_is(huge, sizeof huge) && !lim_over && win_most <= 32767,
+	      "http, 2 MiB chunked through a 32 KiB window: exact");
+	r = fetch_window("https://peer.lisa.test:8443/huge-close", 32767, 2048, 500000, 3000);
+	check(r == FUJI_ST_OK && body_is(huge, sizeof huge) && !lim_over && win_most <= 32767,
+	      "https, 2 MiB to the close (close_notify) through a 32 KiB window, a 3 s pause: exact");
+	r = fetch_window("http://peer.lisa.test:8080/huge-close", 32767, 2048, 0, 0);
+	check(r == FUJI_ST_OK && body_is(huge, sizeof huge) && !lim_over && win_most <= 32767,
+	      "http, 2 MiB to the close through a 32 KiB window: exact");
+	r = fetch_window("https://peer.lisa.test:8443/close-abrupt", 4096, 64, 0, 0);
+	check(r == FUJI_ST_NOCONN && !lim_over, "https, a body to the close without close_notify, through a small window: NOCONN");
+	r = fetch_window("https://peer.lisa.test:8443/big", 1000, 8, 0, 0);
+	check(r == FUJI_ST_OK && body_is(big, sizeof big) && !lim_over && win_most <= 1000,
+	      "https, /big (chunked, a trailer) through a 1,000-byte window: exact");
 
 	/* one at a time; cancelling is quiet */
 	r = fuji_http_start(&h, "GET", "https://peer.lisa.test:8443/big", NULL, 0, on_body, on_done, NULL);

@@ -16,6 +16,9 @@
 #                      /big              100,000 bytes, chunked (sizes that vary, an extension, a trailer)
 #                      /close            12,000 bytes to the connection's close, without a length
 #                      /close-abrupt     the same, but over TLS the connection closes without close_notify
+#                      /huge             2 MiB (HUGE), with Content-Length; its reader may pause for a minute
+#                      /huge-chunked     the same, chunked in pieces of up to 64 KiB
+#                      /huge-close       the same, to the connection's close (close_notify over TLS)
 #                      /echo             (POST) the body back
 #                      /missing          404, with a body the client must not hand on
 #                      /redirect         302 to https://peer.lisa.test:8443/hello
@@ -38,6 +41,7 @@ import testpeer    # noqa: E402
 
 BIG = bytes((i * 31 + (i >> 8)) & 255 for i in range(100000))
 CLOSE_BODY = b'closed body\n' * 1000
+HUGE = bytes((i * 131 + (i >> 11)) & 255 for i in range(2 * 1024 * 1024))
 
 
 def make_dc42():
@@ -74,6 +78,22 @@ def answer(c, method, path, body):
             c.sendall(DC42)
         except OSError:
             pass
+    elif path in ('/huge', '/huge-chunked', '/huge-close'):
+        c.settimeout(120)                              # the client may stop reading for a while (its window full)
+        if path == '/huge':
+            send_head(c, 200, 'OK', [('Content-Length', str(len(HUGE))), ('Connection', 'close')])
+            c.sendall(HUGE)
+        elif path == '/huge-chunked':
+            send_head(c, 200, 'OK', [('Transfer-Encoding', 'chunked'), ('Connection', 'close')])
+            at, k = 0, 1
+            while at < len(HUGE):
+                n = min(len(HUGE) - at, (k * 2654435761) % 65536 + 1)
+                c.sendall(b'%x\r\n' % n + HUGE[at:at + n] + b'\r\n')
+                at += n
+                k += 1
+            c.sendall(b'0\r\n\r\n')
+        else:
+            c.sendall(b'HTTP/1.0 200 OK\r\nContent-Type: application/octet-stream\r\n\r\n' + HUGE)
     elif path in ('/close', '/close-abrupt'):
         c.sendall(b'HTTP/1.0 200 OK\r\nContent-Type: text/plain\r\n\r\n' + CLOSE_BODY)
     elif path == '/echo':
