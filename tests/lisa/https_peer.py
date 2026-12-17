@@ -210,7 +210,7 @@ def answer_old(c, method, path, body):
             c.sendall(b'HTTP/1.0 200 OK\r\nContent-Type: application/octet-stream\r\n\r\n' + HUGE)
     elif path in ('/close', '/close-abrupt'):
         c.sendall(b'HTTP/1.0 200 OK\r\nContent-Type: text/plain\r\n\r\n' + CLOSE_BODY)
-    elif path == '/reset':                             # 17 December 2026: an answer cut short by an RST mid-body
+    elif path == '/reset':                             # 16 December 2026: an answer cut short by an RST mid-body
         send_head(c, 200, 'OK', [('Content-Length', '50000'), ('Connection', 'close')])
         c.sendall(HUGE[:20000])
         time.sleep(0.5)

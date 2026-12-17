@@ -249,7 +249,7 @@ answers of any size go through:
   the window is drained, and stays. A failure mid-stream drops what is in the window: STATUS says 0
   waiting, 207, and a READ is NAKed. Lisa Store is nearly always in the middle of what its last
   STATUS said was waiting, so its next READ is NAKed and it says "The download stopped half way."
-- Why a request failed (17 December 2026, after a 267,776-byte bundle stopped at 65% on the owner's
+- Why a request failed (16 December 2026, after a 267,776-byte bundle stopped at 65% on the owner's
   Pi 3 over WiFi, and never on a PC): the client logs it at WARN, so it reaches the Pi's kernel log
   (`[RIPTIDE]` lines; `mac.logsave=30` in `cmdline.txt` saves the log to `aurora68.log` on the SD
   card every 30 s), two lines: `fuji_http: failed: REASON; N body bytes delivered, M to come`

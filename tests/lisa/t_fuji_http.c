@@ -98,7 +98,7 @@ u64 port_micros(void)
 	clock_gettime(CLOCK_MONOTONIC, &ts);
 	return (u64)ts.tv_sec * 1000000u + (u64)(ts.tv_nsec / 1000);
 }
-static char logbuf[8192];                       /* the card's log since log_clear() (17 December 2026) */
+static char logbuf[8192];                       /* the card's log since log_clear() (16 December 2026) */
 static size_t log_len;
 static void log_clear(void) { log_len = 0; logbuf[0] = 0; }
 static int log_has(const char *s) { return strstr(logbuf, s) != NULL; }
@@ -464,7 +464,7 @@ static void run_tests(void)
 	log_clear();
 	r = fetch("GET", "https://peer.lisa.test:8443/close-abrupt", NULL, 0);
 	check(r == FUJI_ST_NOCONN, "https, a body to the close without close_notify (could be cut short): NOCONN");
-	/* 17 December 2026: a failed request says why in the card's log (at WARN: the Pi's kernel log has it) */
+	/* 16 December 2026: a failed request says why in the card's log (at WARN: the Pi's kernel log has it) */
 	check(log_has("fuji_http: failed: closed without TLS's close_notify; 12000 body bytes delivered") &&
 	      log_has("fuji_http: tcp state "), "the log says why: closed without close_notify, 12000 bytes, the connection's state");
 	log_clear();

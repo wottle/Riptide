@@ -242,7 +242,7 @@ int main(void)
   host_feed(&fb, ans, sizeof ans, 256);
   lastlog[0] = 0;
   fujibus_http_done(&fb, FUJI_ST_NOCONN, NULL, 0); assert(reply(&fb) == 0);
-  /* 17 December 2026: the log says what the failure took from the Lisa (the bytes it had not read yet) */
+  /* 16 December 2026: the log says what the failure took from the Lisa (the bytes it had not read yet) */
   assert(strstr(lastlog, "HTTP done: status 207 in the middle of the answer: 32767 unread bytes dropped"));
   status(&fb); m = reply(&fb); assert(m == 10 && waiting_of() == 0 && pk[8] == 0 && pk[9] == 207);
   readn(&fb, 1); m = reply(&fb); assert(pk[1] == 0x15);

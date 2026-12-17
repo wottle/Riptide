@@ -149,7 +149,7 @@ static void finish(struct fuji_http *h, int status)
 
 static int so_error(int fd);
 
-/* The request fails (NOCONN), and says why in the card's log at WARN, which the Pi's kernel log keeps (17 December
+/* The request fails (NOCONN), and says why in the card's log at WARN, which the Pi's kernel log keeps (16 December
    2026: on the owner's Pi 3 a 267,776-byte bundle stopped at 65% for Lisa Store, and nothing said why; on a PC it
    never failed): the reason, how much of the body came, and the connection's state then. */
 static void fail(struct fuji_http *h, const char *why)
