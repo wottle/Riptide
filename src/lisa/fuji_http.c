@@ -41,6 +41,9 @@ extern const uint32_t fuji_build_time;
 #define FH_STALL_MS   8000                      /* a resumable body with nothing received for so long: resumed (fix round 1) */
 #define FH_RECONN_MS  3000                      /* a resume's connection, for each address (fix round 1) */
 static const u16 backoff_ms[FH_RESUMES] = { 100, 1000, 2000 };   /* before each resume */
+#define FH_RCVBUF     65536                     /* the socket's receive buffer: the reader is a Lisa behind a 32 KiB window,
+                                                   and auto-tuning to net.inet.tcp.rmem_max (256 KB) would put the card's
+                                                   1 MiB pool under memory pressure on every pause (16 December 2026) */
 #define FH_VALID      128                       /* the longest ETag or Last-Modified kept to check a resume against */
 
 enum { FH_IDLE, FH_FAIL, FH_NET, FH_RESOLVE, FH_CONNECT, FH_IO, FH_WAIT };
@@ -367,12 +370,13 @@ static void connect_next(struct fuji_http *h)
 	while (x->at < x->naddr) {
 		struct rt_sockaddr_in6 sa;
 		int one = 1, r;
-		s32 v6only = 0;
+		s32 v6only = 0, rcvbuf = FH_RCVBUF;
 		x->fd = rt_api_socket(&ctx, RT_AF_INET6, RT_SOCK_STREAM, 0);
 		if (x->fd < 0)
 			break;
 		rt_api_ioctl(&ctx, x->fd, RT_FIONBIO, &one);
 		rt_api_setsockopt(&ctx, x->fd, RT_IPPROTO_IPV6, RT_IPV6_V6ONLY, &v6only, sizeof v6only);
+		rt_api_setsockopt(&ctx, x->fd, RT_SOL_SOCKET, RT_SO_RCVBUF, &rcvbuf, sizeof rcvbuf);
 		memset(&sa, 0, sizeof sa);
 		sa.sin6_len = RT_SIN6_LEN;
 		sa.sin6_family = RT_AF_INET6;

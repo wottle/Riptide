@@ -13,6 +13,7 @@
 #include "card.h"
 #include "fuji_http.h"
 #include "fujibus.h"
+#include "rt/rt_stats.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <unistd.h>
@@ -401,7 +402,7 @@ static void run_tests(void)
 	struct rt_dhcp_info di;
 	static u8 big[100000], post[300], closed[12000], post_big[40000];
 	static u8 huge[2 * 1024 * 1024];
-	u32 t0 = rt_now_ms();
+	u32 t0 = rt_now_ms(), press0, drops0;
 	size_t i;
 	int r;
 
@@ -489,7 +490,14 @@ static void run_tests(void)
 	r = fetch("GET", "http://nowhere.lisa.test:8080/hello", NULL, 0);
 	check(r == FUJI_ST_NOCONN, "a name that does not exist: NOCONN");
 
-	/* a delivery limit (16 December 2026): 2 MiB through a 32 KiB window, each poll giving no more than its room */
+	/* a delivery limit (16 December 2026): 2 MiB through a 32 KiB window, each poll giving no more than its room.
+	   None of them is resumed (/huge honours a Range, but fuji_http_run.sh fails a Range on it): a stall after the
+	   32 s pause, 2 runs in 4, was Riptide's TCP dropping segments inside the window it had offered once socket memory
+	   reached net.inet.tcp.mem_high (the sender's retransmission timer backed off meanwhile). Nor does the card's
+	   socket memory come under pressure: the connection's receive buffer is 64 KiB, not auto-tuned to 256 KB. */
+	press0 = rt_tcpstat.TCPMemoryPressures;
+	drops0 = rt_tcpstat.TCPMemLimitDrops + rt_tcpstat.TCPRcvQDrop;
+	log_clear();
 	r = fetch_window("https://peer.lisa.test:8443/huge", 32767, 2048, 300000, 32000);
 	check(r == FUJI_ST_OK && body_is(huge, sizeof huge) && !lim_over && win_most <= 32767,
 	      "https, 2 MiB with Content-Length through a 32 KiB window, a 32 s pause (longer than the idle limit): exact");
@@ -508,6 +516,9 @@ static void run_tests(void)
 	r = fetch_window("http://peer.lisa.test:8080/huge-close", 32767, 2048, 0, 0);
 	check(r == FUJI_ST_OK && body_is(huge, sizeof huge) && !lim_over && win_most <= 32767,
 	      "http, 2 MiB to the close through a 32 KiB window: exact");
+	check(log_count("fuji_http: resuming") == 0 && rt_tcpstat.TCPMemLimitDrops + rt_tcpstat.TCPRcvQDrop == drops0,
+	      "the 2 MiB bodies: none resumed, no segment dropped for memory");
+	check(rt_tcpstat.TCPMemoryPressures == press0, "the 2 MiB bodies: the card's socket memory never under pressure");
 	/* a reader that stops for good (a Lisa reset mid-download) does not hold the pool for ever (fix round 1): held
 	   with no room for the hold limit (3 minutes; 5 s here), the request ends NOCONN */
 	fuji_http_set_hold_limit(5000);

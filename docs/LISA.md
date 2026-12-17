@@ -290,6 +290,14 @@ answers of any size go through:
   a resume that takes longer than that plus 3 s (a slow name lookup, connections that time out)
   still ends Lisa Store's download, and it says "The download did not arrive whole." rather than
   "stopped half way". A stall is noticed only after 8 s, so at high speeds it is usually too late.
+- The request's receive buffer (16 December 2026): 64 KiB (`SO_RCVBUF`, `FH_RCVBUF`), not auto-tuned
+  to `net.inet.tcp.rmem_max` (256 KB): the reader is the Lisa behind a 32 KiB window, and a 256 KB
+  queue put the card's 1 MiB pool under memory pressure on every pause. Riptide's TCP also no longer
+  offers a window that socket memory cannot hold below `net.inet.tcp.mem_high`: it used to drop the
+  segments inside it, the sender's retransmission timer backed off while the reader was held, and
+  after the pause the sender stayed silent for 8 s and more (2 runs in 4 of the 2 MiB test with a 32 s
+  pause; the 8 s stall rule then resumed it). That was a likely cause of the Pi 3's download that
+  stopped at 65%.
 - The responder's log (16 December 2026): a line per packet (`<- dev .. cmd ..`), per STATUS answer
   (`STATUS -> ...`) and per poll of the clock, adapter or WiFi only when it is asked for: the host
   build's `-v` (`riptide-lisacard -v`; lisarun's card at INFO), or a card built with
@@ -401,7 +409,9 @@ is held (over https and http), a cut in the middle of a TLS record (port 8445, w
 does TLS by hand) with the body held and twice with a fast reader, all byte-exact; a server silent
 mid-body (no RST, no close) resumed after 8 s; a certificate refused on the resume's connection fails
 at once with no second try; a cancel during the pause before a resume is quiet; a 206 without a
-Content-Range fails; a weak ETag without a Last-Modified is never resumed.
+Content-Range fails; a weak ETag without a Last-Modified is never resumed. The 2 MiB bodies (one with a
+32 s pause) are never resumed (the script fails a Range on `/huge`), no segment is dropped for memory,
+and the card's socket memory never comes under pressure.
 
 The FujiNet (15 December 2026): `t_fujibus.c` (also built with `-DFB_NO_INET`) and `t_fujibus_media.c`
 test the responder alone, with a stand-in host; `sh tests/lisa/fuji_run.sh`, as root, tests the card's

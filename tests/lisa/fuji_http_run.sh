@@ -125,7 +125,7 @@ grep -q '^req 8443 GET /cut-rst/h/1 .* range=bytes=30000-' "$work/peer.log" &&
     { echo "fuji_http_run.sh: FAILED: the redirected request was not resumed at its final URL"; failed=1; }
 [ "$(grep -c '^req 8443 POST /echo-cut ' "$work/peer.log")" = 1 ] ||
     { echo "fuji_http_run.sh: FAILED: a POST cut short was sent again"; failed=1; }
-if grep '^req ' "$work/peer.log" | grep -v '/cut-\|/reset\|/redirect-cut\|/huge ' | grep -q 'range=bytes'; then
+if grep '^req ' "$work/peer.log" | grep -v '/cut-\|/reset\|/redirect-cut' | grep -q 'range=bytes'; then
     echo "fuji_http_run.sh: FAILED: a Range on a request that was not resumed"; failed=1
 fi
 [ -s "$work/peer.err" ] && { echo "fuji_http_run.sh: the servers' errors:"; cat "$work/peer.err"; failed=1; }

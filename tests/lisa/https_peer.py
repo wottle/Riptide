@@ -17,7 +17,8 @@
 #                      /close            12,000 bytes to the connection's close, without a length
 #                      /close-abrupt     the same, but over TLS the connection closes without close_notify
 #                      /huge             2 MiB (HUGE), with Content-Length and an ETag; its reader may pause for a minute;
-#                                        a Range is honoured (206) (fix round 1)
+#                                        a Range is honoured (206) (fix round 1), but fuji_http_run.sh fails one: no /huge
+#                                        request may be resumed (16 December 2026)
 #                      /huge-chunked     the same, chunked in pieces of up to 64 KiB
 #                      /huge-close       the same, to the connection's close (close_notify over TLS)
 #                      /bundle           HUGE's first 600,000 bytes, with Content-Length (an install bundle's size)
@@ -141,8 +142,9 @@ def answer(c, method, path, body, hdr):
                                     ('Connection', 'close')])
         return False
     if path == '/huge' and hdr.get('range', '').startswith('bytes='):
-        # fix round 1: a Range honoured, as a real server would (the client resumes a body that stalls for 8 s, and
-        # after a long zero window the sender here has been seen to stay silent that long)
+        # fix round 1: a Range honoured, as a real server would (the client resumes a body that stalls for 8 s).
+        # 16 December 2026: the silence seen here after a long pause was Riptide's TCP dropping segments inside its
+        # own window (fixed); fuji_http_run.sh now fails any Range on /huge, so a stall shows
         start = int(hdr['range'][6:].rstrip('-'))
         c.settimeout(120)
         send_head(c, 206, 'Partial Content', [('Content-Length', str(len(HUGE) - start)), ('ETag', ETAG),
