@@ -240,7 +240,7 @@ static int fetch_window(const char *url, size_t window, size_t per_ms, size_t pa
 	return done_calls == 1 ? done_status : -1;
 }
 
-/* ---- resuming a GET cut short (18 December 2026) ---- */
+/* ---- resuming a GET cut short (16 December 2026) ---- */
 static int log_count(const char *s)
 {
 	int n = 0;
@@ -257,12 +257,93 @@ static int resumed(const char *url, int resumes, int windowed)
 {
 	int r;
 	log_clear();
-	r = windowed ? fetch_window(url, 32767, 64, 0, 0) : fetch("GET", url, NULL, 0);
+	/* windowed 2: the reader stops for 3 s once 40,000 bytes have come, so that the body is held at a later cut */
+	r = windowed == 2 ? fetch_window(url, 32767, 64, 40000, 3000) : windowed ? fetch_window(url, 32767, 64, 0, 0) :
+	    fetch("GET", url, NULL, 0);
 	if (verbose)
 		printf("     %d resumes logged\n", log_count("fuji_http: resuming"));
 	return r == FUJI_ST_OK && body_is(rbody, RBODY_LEN) && log_count("fuji_http: resuming") == resumes &&
 	       !log_has("fuji_http: failed");
 }
+/* the bytes delivered when the first resume began, from its log line; 0 if there was none */
+static unsigned long first_resume_at(void)
+{
+	const char *p = strstr(logbuf, "fuji_http: resuming (try 1 of 3) after: ");
+	p = p ? strstr(p, "; ") : NULL;
+	return p ? strtoul(p + 2, NULL, 10) : 0;
+}
+/* polls (as fetch does) until the card's log has s, or ms pass: 1 if it came */
+static int poll_until_log(const char *s, u32 ms)
+{
+	u32 t0 = rt_now_ms();
+	while (!log_has(s) && rt_now_ms() - t0 < ms) {
+		fuji_http_poll(&h);
+		card_turn();
+	}
+	return log_has(s);
+}
+
+/* fix round 1 (16 December 2026) */
+static void resume_round1(void)
+{
+	unsigned long at;
+	int r;
+	/* the case that broke on the Pi: the cut far past the window while the reader is stopped, so that the body is
+	   held at the cut (BearSSL's unacknowledged plaintext, plain http's receive leftovers, the socket's queue).
+	   Riptide keeps what was received before an RST, so the held bytes still come, and the rest is asked for */
+	check(resumed("https://peer.lisa.test:8443/cut-rst/p/1/120000", 1, 2) && first_resume_at() > 0,
+	      "https, reset after 120,000 bytes while the reader had stopped (the body held): resumed, byte-exact");
+	if (verbose)
+		printf("     resumed at %lu\n", first_resume_at());
+	check(resumed("http://peer.lisa.test:8080/cut-rst/q/1/120000", 1, 2) && first_resume_at() > 0,
+	      "http, reset after 120,000 bytes while the reader had stopped (the body held): resumed, byte-exact");
+	/* in the middle of a record: what BearSSL had of the last record is lost, the Range starts before it */
+	check(resumed("https://peer.lisa.test:8445/cut-mid/r/1/120000", 1, 2) && (at = first_resume_at()) > 0 && at < 120000,
+	      "https, reset in the middle of a TLS record after 120,000 bytes, the body held: resumed, byte-exact");
+	if (verbose)
+		printf("     resumed at %lu\n", first_resume_at());
+	check(resumed("https://peer.lisa.test:8445/cut-mid/s/2/70000", 2, 0) && (at = first_resume_at()) > 0 && at < 70000,
+	      "https, cut twice in the middle of a TLS record, a fast reader: resumed twice, byte-exact");
+	/* a stall (WiFi gone: no RST, no close) is noticed after 8 s, not the idle limit's 30 */
+	check(resumed("https://peer.lisa.test:8443/cut-stall/t/1", 1, 0) &&
+	      log_has("after: nothing received for 8 s; 30000 body bytes delivered"),
+	      "https, the server silent mid-body (no RST, no close): resumed after 8 s, byte-exact");
+	check(resumed("http://peer.lisa.test:8080/cut-stall/t2/1", 1, 0), "http, the server silent mid-body: resumed after 8 s");
+	/* a certificate refused on the resume's connection: no more tries */
+	log_clear();
+	got_len = 0;
+	done_calls = body_calls = 0;
+	done_status = -1;
+	r = fuji_http_start(&h, "GET", "https://peer.lisa.test:8443/cut-rst/x1/1", NULL, 0, on_body, on_done, NULL);
+	if (r == 0 && poll_until_log("fuji_http: resuming", 30000))
+		fuji_http_set_time(2300000000u);        /* 2042: the peer's certificate ran out in 2040 */
+	poll_until_log("fuji_http: failed", 30000);
+	turns_ms(3000);
+	fuji_http_set_time(1765000000u);
+	check(done_calls == 1 && done_status == FUJI_ST_NOCONN && got_len == 30000 && log_count("fuji_http: resuming") == 1 &&
+	      log_has("fuji_http: failed: TLS error 54"),
+	      "the resume's certificate refused (expired): NOCONN at once, no second try");
+	/* cancelled during the pause before a resume: quiet, and the next request runs */
+	log_clear();
+	done_calls = 0;
+	r = fuji_http_start(&h, "GET", "https://peer.lisa.test:8443/cut-rst/x2/1", NULL, 0, on_body, on_done, NULL);
+	if (r == 0 && poll_until_log("fuji_http: resuming", 30000))
+		fuji_http_cancel(&h);
+	turns_ms(3000);
+	check(done_calls == 0 && !fuji_http_busy(&h), "cancelled while waiting to resume: no on_done, not busy");
+	r = fetch("GET", "https://peer.lisa.test:8443/hello", NULL, 0);
+	check(r == FUJI_ST_OK && body_is("hello\n", 6), "and the next request runs");
+	/* refusals */
+	log_clear();
+	r = fetch("GET", "https://peer.lisa.test:8443/cut-norange/y/1", NULL, 0);
+	check(r == FUJI_ST_NOCONN && got_len == 30000 && log_has("fuji_http: failed: a resume's Content-Range does not match"),
+	      "a resume answered 206 without a Content-Range: NOCONN");
+	log_clear();
+	r = fetch("GET", "https://peer.lisa.test:8443/cut-weak/z/1", NULL, 0);
+	check(r == FUJI_ST_NOCONN && got_len == 30000 && !log_has("fuji_http: resuming"),
+	      "a weak ETag and no Last-Modified (nothing to check the rest by): never resumed");
+}
+
 static void resume_tests(void)
 {
 	int r;
@@ -312,6 +393,7 @@ static void resume_tests(void)
 	log_clear();
 	r = fetch("GET", "https://peer.lisa.test:8443/close-abrupt", NULL, 0);
 	check(r == FUJI_ST_NOCONN && !log_has("fuji_http: resuming"), "a body to the close (no length), cut: never resumed");
+	resume_round1();
 }
 
 static void run_tests(void)
@@ -389,7 +471,7 @@ static void run_tests(void)
 	r = fetch("GET", "https://peer.lisa.test:8443/reset", NULL, 0);
 	check(r == FUJI_ST_NOCONN && got_len == 20000 && !memcmp(got, huge, 20000),
 	      "https, an answer reset (RST) after 20,000 of its 50,000 bytes: NOCONN, the 20,000 delivered first");
-	/* 18 December 2026: the request is resumed first (a GET, 200, a Content-Length), but /reset ignores the Range */
+	/* 16 December 2026: the request is resumed first (a GET, 200, a Content-Length), but /reset ignores the Range */
 	check(log_has("fuji_http: resuming (try 1 of 3) after: receive failed (error ") &&
 	      log_has("; 20000 body bytes delivered, 30000 to come"), "the log says why: the receive failed (reset), 20000 of 50000");
 	check(log_has("fuji_http: failed: a resume was answered HTTP 200, not 206"),

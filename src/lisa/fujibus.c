@@ -213,7 +213,7 @@ static void flog(fujibus_t *fb, const char *fmt, ...)
   va_end(ap);
   fb->host->log(fb->ctx, buf);
 }
-/* a line for every packet, STATUS or poll only when the host asks for them (fb->verbose, 18 December 2026): on the
+/* a line for every packet, STATUS or poll only when the host asks for them (fb->verbose, 16 December 2026): on the
  * Pi the card's log is the kernel's 64 KiB ring, and a download's packets pushed everything else out of it */
 #define VLOG(fb, ...) \
   do \

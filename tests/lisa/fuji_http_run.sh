@@ -114,7 +114,7 @@ grep -q '^conn 8444' "$work/peer.log" || { echo "fuji_http_run.sh: FAILED: no co
 if grep -q '^req 8444' "$work/peer.log"; then
     echo "fuji_http_run.sh: FAILED: a request went to the server with the rogue certificate"; failed=1
 fi
-# resuming (18 December 2026): the resumes asked for the rest with a Range and the first answer's validator, at the
+# resuming (16 December 2026): the resumes asked for the rest with a Range and the first answer's validator, at the
 # final URL after a redirect; a POST cut short was not sent again
 grep -q '^req 8443 GET /cut-rst/a/1 .* range=bytes=30000- if-range="lisa-1"$' "$work/peer.log" ||
     { echo "fuji_http_run.sh: FAILED: no resume with Range: bytes=30000- and If-Range: the ETag"; failed=1; }
@@ -125,7 +125,7 @@ grep -q '^req 8443 GET /cut-rst/h/1 .* range=bytes=30000-' "$work/peer.log" &&
     { echo "fuji_http_run.sh: FAILED: the redirected request was not resumed at its final URL"; failed=1; }
 [ "$(grep -c '^req 8443 POST /echo-cut ' "$work/peer.log")" = 1 ] ||
     { echo "fuji_http_run.sh: FAILED: a POST cut short was sent again"; failed=1; }
-if grep '^req ' "$work/peer.log" | grep -v '/cut-\|/reset\|/redirect-cut' | grep -q 'range=bytes'; then
+if grep '^req ' "$work/peer.log" | grep -v '/cut-\|/reset\|/redirect-cut\|/huge ' | grep -q 'range=bytes'; then
     echo "fuji_http_run.sh: FAILED: a Range on a request that was not resumed"; failed=1
 fi
 [ -s "$work/peer.err" ] && { echo "fuji_http_run.sh: the servers' errors:"; cat "$work/peer.err"; failed=1; }

@@ -37,8 +37,10 @@ extern const uint32_t fuji_build_time;
 #define FH_HOLD_MS    180000                    /* the body held back for room so long (nobody reads): it fails */
 #define FH_HEAD_MAX   4096
 #define FH_RX         2048
-#define FH_RESUMES    3                         /* a GET cut short is resumed so many times at most (18 December 2026) */
-#define FH_BACKOFF_MS 500                       /* before the first resume; doubled for each after it */
+#define FH_RESUMES    3                         /* a GET cut short is resumed so many times at most (16 December 2026) */
+#define FH_STALL_MS   8000                      /* a resumable body with nothing received for so long: resumed (fix round 1) */
+#define FH_RECONN_MS  3000                      /* a resume's connection, for each address (fix round 1) */
+static const u16 backoff_ms[FH_RESUMES] = { 100, 1000, 2000 };   /* before each resume */
 #define FH_VALID      128                       /* the longest ETag or Last-Modified kept to check a resume against */
 
 enum { FH_IDLE, FH_FAIL, FH_NET, FH_RESOLVE, FH_CONNECT, FH_IO, FH_WAIT };
@@ -81,7 +83,7 @@ struct fuji_http_x {
 	u32 delivered;                              /* body bytes given to on_body (for the failure's log line) */
 	int neterr;                                 /* the last send's or receive's error (a positive RT_E*) */
 	const char *why;                            /* fail_later's reason */
-	/* resuming (18 December 2026): a GET answered 200 with a Content-Length may be resumed with a Range */
+	/* resuming (16 December 2026): a GET answered 200 with a Content-Length may be resumed with a Range */
 	u8 resumable;                               /* the first answer was such a one: total and the validators hold */
 	u8 resuming;                                /* a resume is under way: its answer must be the rest (206) */
 	u8 resumes;                                 /* how many were started */
@@ -178,9 +180,10 @@ static void fail(struct fuji_http *h, const char *why)
 static void close_conn(struct fuji_http_x *x);
 
 /* A connection that ended before the body's end (an RST, a close without close_notify or before the Content-Length's
-   end, a TLS error, nothing for 30 s), or a resume's connection that could not be made: if the request is a GET
-   whose first answer was 200 with a Content-Length, it is resumed (18 December 2026; on the owner's Pi 3 over WiFi
-   a 267,776-byte bundle stopped once at 65%): after a pause (FH_BACKOFF_MS, doubled each time) a new connection to
+   end, a TLS error mid-body, nothing received for 8 s with room, nothing at all for 30 s), or a resume's lookup or
+   connection that could not be made (it uses up a try): if the request is a GET
+   whose first answer was 200 with a Content-Length, it is resumed (16 December 2026; on the owner's Pi 3 over WiFi
+   a 267,776-byte bundle stopped once at 65%): after a pause (backoff_ms: 0.1, 1, 2 s) a new connection to
    the same (final) URL asks for the rest, Range: bytes=<delivered>-, If-Range: the first answer's validator, and
    only a 206 whose Content-Range is exactly that rest of the same length, with the same ETag (or Last-Modified),
    is taken (parse_head). on_body sees one body; the responder's window keeps serving the Lisa meanwhile. At most
@@ -214,7 +217,7 @@ static void fail_or_resume(struct fuji_http *h, const char *why)
 	x->rx_at = x->rx_n = 0;
 	x->neterr = 0;
 	x->resuming = 1;
-	x->wait_ms = (u32)FH_BACKOFF_MS << (x->resumes - 1);
+	x->wait_ms = backoff_ms[x->resumes - 1];
 	x->mark = rt_now_ms();
 	h->state = FH_WAIT;
 }
@@ -562,7 +565,7 @@ static int parse_range(const char *s, u32 *d, u32 *e, u32 *t)
 	return *s ? -1 : 0;
 }
 
-/* A resume's answer (18 December 2026): taken only if it is the rest of the same body, a 206 whose Content-Range is
+/* A resume's answer (16 December 2026): taken only if it is the rest of the same body, a 206 whose Content-Range is
    bytes <delivered>-<total-1>/<total> with a Content-Length to match, and the first answer's ETag (or, without one,
    its Last-Modified, if the 206 says it). Anything else (a 200 with the whole body again: the Range ignored or the
    If-Range not matched; a redirect; another range or length; another ETag) fails the request (NOCONN): never a
@@ -693,8 +696,11 @@ static int parse_head(struct fuji_http *h)
 	x->mode = chunked ? BODY_CHUNKED : have_len ? BODY_LENGTH : BODY_CLOSE;
 	x->left = chunked ? 0 : len;
 	/* a GET's 200 with a Content-Length may be resumed if it is cut short, its validators kept to check the rest by */
+	/* (fix round 1) a weak ETag alone cannot go in If-Range: without a Last-Modified, nothing could stop a resume
+	   from taking the rest of a changed file (Cloudflare weakens ETags it compresses); with no validator at all the
+	   length is all there is, and the rest is taken on the length alone */
 	if (!strcmp(x->method, "GET") && x->code == 200 && x->mode == BODY_LENGTH && (!etag || strlen(etag) < FH_VALID) &&
-	    (!lastmod || strlen(lastmod) < FH_VALID)) {
+	    (!lastmod || strlen(lastmod) < FH_VALID) && !(etag && !rt_strncasecmp(etag, "W/", 2) && !lastmod)) {
 		x->resumable = 1;
 		x->total = len;
 		rt_strlcpy(x->etag, etag ? etag : "", sizeof x->etag);
@@ -983,7 +989,13 @@ static void io_tls(struct fuji_http *h)
 			{
 				char why[40];
 				rt_snprintf(why, sizeof why, "TLS error %d", err);
-				fail_or_resume(h, why);
+				/* a cut mid-body on an established connection may be resumed (a record cut short, a bad MAC
+				   from a damaged one); never a certificate refused (BR_ERR_X509_*: 32 to 63) nor a fatal
+				   alert either way, and never in a resume's handshake (fix round 1) */
+				if (x->in_body && !(err >= 32 && err <= 63) && err < BR_ERR_RECV_FATAL_ALERT)
+					fail_or_resume(h, why);
+				else
+					fail(h, why);
 			}
 			return;
 		}
@@ -1148,7 +1160,7 @@ void fuji_http_poll_max(struct fuji_http *h, size_t max)
 			}
 			e = 1;
 		}
-		if (e || rt_now_ms() - x->mark >= FH_CONN_MS) {
+		if (e || rt_now_ms() - x->mark >= (x->resuming ? FH_RECONN_MS : FH_CONN_MS)) {
 			close_conn(x);
 			connect_next(h);
 		}
@@ -1170,6 +1182,12 @@ void fuji_http_poll_max(struct fuji_http *h, size_t max)
 			return;
 		}
 		x->free_mark = rt_now_ms();             /* not held back (give() also marks every delivery) */
+		/* fix round 1: a resumable body with nothing received for FH_STALL_MS while there is room (WiFi gone,
+		   no RST, no close) is resumed long before the idle limit, and before Lisa Store's window runs dry */
+		if (x->resumable && (x->in_body || x->resuming) && rt_now_ms() - x->mark >= FH_STALL_MS) {
+			fail_or_resume(h, "nothing received for 8 s");
+			return;
+		}
 		if (rt_now_ms() - x->mark >= FH_IDLE_MS)
 			fail_or_resume(h, "nothing sent or received for 30 s");
 		return;

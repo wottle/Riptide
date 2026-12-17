@@ -45,7 +45,7 @@ $(FUJI_STAMP):
 	@mkdir -p $(BUILD)
 	@rm -f $(BUILD)/fuji-*.stamp
 	@touch $@
-# FUJI_VERBOSE=1 (18 December 2026): the responder logs every packet, STATUS answer and poll, as the host build's -v
+# FUJI_VERBOSE=1 (16 December 2026): the responder logs every packet, STATUS answer and poll, as the host build's -v
 # does (the Pi's card has no -v); fuji_card.c is compiled again when it changes
 FUJI_VERBOSE ?= 0
 ifeq ($(FUJI_VERBOSE),1)

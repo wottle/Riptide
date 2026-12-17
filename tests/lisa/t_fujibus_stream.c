@@ -154,7 +154,7 @@ static void stream_one(const uint8_t *ans, size_t total, int slow)
   fujibus_free(&fb);
 }
 
-/* Lisa Store's pace at 19,200 baud (18 December 2026): a READ of 256 and its 266-byte reply take about 140 ms, a
+/* Lisa Store's pace at 19,200 baud (16 December 2026): a READ of 256 and its 266-byte reply take about 140 ms, a
  * STATUS once all it said is read; the network fills the window at once, except for gap_ms after cut_at bytes (the
  * card resuming a GET cut short: fuji_http.c says nothing to the responder meanwhile).  0 if the Lisa read the whole
  * answer byte-exact and its end (136); -1 if a STATUS said "0 waiting" before it (Lisa Store's end: the download
@@ -372,7 +372,7 @@ int main(void)
 
   fujibus_free(&fb);
 
-  /* 18 December 2026: the card resumes a GET cut short (fuji_http.c); the responder sees only a pause in the body.
+  /* 16 December 2026: the card resumes a GET cut short (fuji_http.c); the responder sees only a pause in the body.
    * At Lisa Store's pace a full window lasts about 18 s, so a resume of a few seconds is not seen at all. */
   lastlog[0] = 0;
   assert(lisastore_pace(ans, 267776, 174000, 4000, 0) == 0);

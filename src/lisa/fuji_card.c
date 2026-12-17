@@ -25,7 +25,7 @@
  * responder's window has room for (fujibus_http_room), so a long answer waits with the server while the
  * Lisa reads; the responder cancels the request (h_cancel) when the Lisa closes, opens again or mounts.
  *
- * A GET cut short is resumed inside fuji_http (18 December 2026): the responder sees only a pause in the body, and
+ * A GET cut short is resumed inside fuji_http (16 December 2026): the responder sees only a pause in the body, and
  * its window goes on serving the Lisa meanwhile. The responder's line per packet is off unless asked for.
  * SPDX-License-Identifier: GPL-2.0-only
  */
@@ -268,7 +268,7 @@ void fuji_card_turn(struct lisacard_serial *s)
 	}
 	if (!active) {
 		fujibus_init(&fb, &host, NULL);
-		/* a line per packet only when asked for (18 December 2026): the card's -v (riptide-lisacard -v, lisarun's
+		/* a line per packet only when asked for (16 December 2026): the card's -v (riptide-lisacard -v, lisarun's
 		   card log at INFO) or a build with FUJI_VERBOSE=1 (make -f Makefile.lisa ... FUJI_VERBOSE=1) */
 #ifdef FUJI_VERBOSE
 		fb.verbose = 1;

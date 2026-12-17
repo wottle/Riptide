@@ -24,10 +24,11 @@
  * on_body), NOTFOUND for 404 and 410 (no body), NOCONN for everything else (no connection, a bad
  * certificate, a refused address, a redirect too many, any other status, a body cut short).
  *
- * A body cut short is resumed first when it can be (18 December 2026): a GET whose (final) answer was 200 with a
- * Content-Length, cut by an RST, a close (without close_notify, or before the length's end), a TLS error or 30 s
- * of nothing, is asked for again from where it stopped (Range, If-Range with the first answer's strong ETag or
- * its Last-Modified) after 0.5, 1 and 2 s, three times at most; only a 206 with exactly the rest of the same body
+ * A body cut short is resumed first when it can be (16 December 2026): a GET whose (final) answer was 200 with a
+ * Content-Length, cut by an RST, a close (without close_notify, or before the length's end), a TLS error mid-body
+ * (not a certificate or an alert) or 8 s with nothing received while there is room, is asked for again from where
+ * it stopped (Range, If-Range with the first answer's strong ETag or its Last-Modified) after 0.1, 1 and 2 s,
+ * three tries at most (a failed reconnect is one); only a 206 with exactly the rest of the same body
  * (Content-Range, Content-Length, the same ETag) is taken, and on_body sees one continuous body. A POST, a
  * chunked body, a body to the close, any other answer to the resume: NOCONN as before. Each resume is one WARN
  * line in the card's log ("fuji_http: resuming (try N of 3) after: <why>; ...").

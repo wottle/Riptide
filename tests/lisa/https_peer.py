@@ -16,7 +16,8 @@
 #                      /big              100,000 bytes, chunked (sizes that vary, an extension, a trailer)
 #                      /close            12,000 bytes to the connection's close, without a length
 #                      /close-abrupt     the same, but over TLS the connection closes without close_notify
-#                      /huge             2 MiB (HUGE), with Content-Length; its reader may pause for a minute
+#                      /huge             2 MiB (HUGE), with Content-Length and an ETag; its reader may pause for a minute;
+#                                        a Range is honoured (206) (fix round 1)
 #                      /huge-chunked     the same, chunked in pieces of up to 64 KiB
 #                      /huge-close       the same, to the connection's close (close_notify over TLS)
 #                      /bundle           HUGE's first 600,000 bytes, with Content-Length (an install bundle's size)
@@ -24,13 +25,19 @@
 #                      /reset            Content-Length: 50,000, 20,000 of them, then the connection reset (an RST)
 #                      /echo             (POST) the body back
 #                      /echo-cut         (POST) Content-Length: the body's length, half of it, then an RST (never resumed)
-#                      /cut-KIND/ID/N    18 December 2026, resuming: RBODY (200,000 bytes of HUGE) with Content-Length,
+#                      /cut-KIND/ID/N    16 December 2026, resuming: RBODY (200,000 bytes of HUGE) with Content-Length,
 #                                        an ETag and a Last-Modified; Range: bytes=S- is honoured (206, Content-Range)
 #                                        when If-Range is the validator (or absent). The first N connections for ID
 #                                        send 30,000 bytes of the body and are cut: KIND rst (an RST), close (closed,
 #                                        without close_notify over TLS); lm: as rst, only a Last-Modified (no ETag);
 #                                        200: a Range is ignored (200, the whole body again); badrange: the 206's
 #                                        Content-Range starts a byte late; etag: the 206 has another ETag
+#                      /cut-KIND/ID/N/AT the same, cut after AT bytes (fix round 1); more KINDs: stall (the first N
+#                                        connections stop sending, open, for 15 s), norange (a 206 without
+#                                        Content-Range), weak (a weak ETag and no Last-Modified: never resumed),
+#                                        mid (on port 8445: the cut falls in the middle of a TLS record)
+#   port 8445          (fix round 1) HTTPS as 8443, with the TLS done by hand (ssl.MemoryBIO), so that a cut can
+#                      fall in the middle of a record
 #                      /redirect-cut/ID  302 to /cut-rst/ID/1
 #                      /missing          404, with a body the client must not hand on
 #                      /redirect         302 to https://peer.lisa.test:8443/hello
@@ -86,29 +93,40 @@ def cut(c, how):
 
 
 def ranged(c, path, hdr):
-    """/cut-KIND/ID/N (18 December 2026): True if the connection was cut"""
+    """/cut-KIND/ID/N (16 December 2026): True if the connection was cut"""
     parts = path.split('/')
     kind, key = parts[1][4:], parts[2]
     limit = int(parts[3]) if len(parts) > 3 else 1
+    at = int(parts[4]) if len(parts) > 4 else 30000
     with cuts_lock:
         n = cuts_seen.get(key, 0)
         cuts_seen[key] = n + 1
-    etag = None if kind == 'lm' else ('"lisa-2"' if kind == 'etag' and n else ETAG)
+    etag = None if kind == 'lm' else ('"lisa-2"' if kind == 'etag' and n else 'W/"lisa-w"' if kind == 'weak' else ETAG)
+    lmod = None if kind == 'weak' else LMOD
     rng, ifr, start = hdr.get('range', ''), hdr.get('if-range'), 0
     if rng.startswith('bytes=') and rng.endswith('-') and kind != '200':
         if kind == 'etag' or ifr is None or ifr == (etag or LMOD):
             start = int(rng[6:-1])
     total = len(RBODY)
-    heads = [('Content-Length', str(total - start)), ('Last-Modified', LMOD), ('Accept-Ranges', 'bytes'),
-             ('Connection', 'close')] + ([('ETag', etag)] if etag else [])
-    if start:
+    heads = [('Content-Length', str(total - start)), ('Accept-Ranges', 'bytes'), ('Connection', 'close')] + \
+        ([('ETag', etag)] if etag else []) + ([('Last-Modified', lmod)] if lmod else [])
+    if start and kind == 'norange':
+        send_head(c, 206, 'Partial Content', heads)
+    elif start:
         first = start + 1 if kind == 'badrange' else start
         send_head(c, 206, 'Partial Content', heads + [('Content-Range', 'bytes %d-%d/%d' % (first, total - 1, total))])
     else:
         send_head(c, 200, 'OK', heads)
     c.settimeout(120)                                  # the client may read slowly (a window)
     if n < limit:
-        c.sendall(RBODY[start:start + 30000])
+        if kind == 'stall':                            # WiFi gone: no RST, no close, nothing
+            c.sendall(RBODY[start:start + at])
+            time.sleep(15)
+            return True
+        if kind == 'mid' and hasattr(c, 'send_cut'):
+            c.send_cut(RBODY[start:start + at])
+        else:
+            c.sendall(RBODY[start:start + at])
         return cut(c, 'close' if kind == 'close' else 'rst')
     c.sendall(RBODY[start:])
     return False
@@ -121,6 +139,16 @@ def answer(c, method, path, body, hdr):
     if path.startswith('/redirect-cut/'):
         send_head(c, 302, 'Found', [('Location', '/cut-rst/%s/1' % path.split('/')[2]), ('Content-Length', '0'),
                                     ('Connection', 'close')])
+        return False
+    if path == '/huge' and hdr.get('range', '').startswith('bytes='):
+        # fix round 1: a Range honoured, as a real server would (the client resumes a body that stalls for 8 s, and
+        # after a long zero window the sender here has been seen to stay silent that long)
+        start = int(hdr['range'][6:].rstrip('-'))
+        c.settimeout(120)
+        send_head(c, 206, 'Partial Content', [('Content-Length', str(len(HUGE) - start)), ('ETag', ETAG),
+                                              ('Content-Range', 'bytes %d-%d/%d' % (start, len(HUGE) - 1, len(HUGE))),
+                                              ('Connection', 'close')])
+        c.sendall(HUGE[start:])
         return False
     if path == '/echo-cut':
         send_head(c, 200, 'OK', [('Content-Length', str(len(body))), ('Connection', 'close')])
@@ -167,7 +195,7 @@ def answer_old(c, method, path, body):
     elif path in ('/huge', '/huge-chunked', '/huge-close'):
         c.settimeout(120)                              # the client may stop reading for a while (its window full)
         if path == '/huge':
-            send_head(c, 200, 'OK', [('Content-Length', str(len(HUGE))), ('Connection', 'close')])
+            send_head(c, 200, 'OK', [('Content-Length', str(len(HUGE))), ('ETag', ETAG), ('Connection', 'close')])
             c.sendall(HUGE)
         elif path == '/huge-chunked':
             send_head(c, 200, 'OK', [('Transfer-Encoding', 'chunked'), ('Connection', 'close')])
@@ -204,13 +232,83 @@ def answer_old(c, method, path, body):
             send_head(c, 500, 'No Such Test', [('Content-Length', '0'), ('Connection', 'close')])
 
 
+class BioConn:
+    """TLS by hand (fix round 1): the records are ours to send, so that a cut can fall in the middle of one"""
+    def __init__(self, sock, ctx):
+        self.s, self.inc, self.out = sock, ssl.MemoryBIO(), ssl.MemoryBIO()
+        self.o = ctx.wrap_bio(self.inc, self.out, server_side=True)
+        while True:
+            try:
+                self.o.do_handshake()
+                break
+            except ssl.SSLWantReadError:
+                self.flush()
+                if not self.fill():
+                    raise OSError('closed in the handshake')
+        self.flush()
+
+    def fill(self):
+        d = self.s.recv(65536)
+        if d:
+            self.inc.write(d)
+        return bool(d)
+
+    def flush(self):
+        d = self.out.read()
+        if d:
+            self.s.sendall(d)
+
+    def recv(self, n):
+        while True:
+            try:
+                return self.o.read(n)
+            except ssl.SSLWantReadError:
+                self.flush()
+                if not self.fill():
+                    return b''
+            except ssl.SSLZeroReturnError:
+                return b''
+
+    def sendall(self, data):
+        while data:
+            k = self.o.write(data)
+            data = data[k:]
+        self.flush()
+
+    def send_cut(self, data):
+        """data's records, all but the last 100 bytes of them: the last record is cut in its middle"""
+        while data:
+            k = self.o.write(data)
+            data = data[k:]
+        d = self.out.read()
+        self.s.sendall(d[:-100])
+
+    def unwrap(self):
+        try:
+            self.o.unwrap()
+        except ssl.SSLError:
+            pass
+        self.flush()
+
+    def settimeout(self, t):
+        self.s.settimeout(t)
+
+    def setsockopt(self, *a):
+        self.s.setsockopt(*a)
+
+    def close(self):
+        self.s.close()
+
+
 def conn(c, path, tls, port):
     testpeer.log(path, 'conn %d' % port)
     data = b''
     try:
         try:
             c.settimeout(20)
-            if tls:
+            if tls and port == 8445:
+                c = BioConn(c, tls)
+            elif tls:
                 c = tls.wrap_socket(c, server_side=True)
             while b'\r\n\r\n' not in data:
                 d = c.recv(4096)
@@ -274,7 +372,7 @@ def main(argv):
     good, rogue = tls_context(certdir, 'leaf'), tls_context(certdir, 'rogue')
     names = {'peer.lisa.test': ([addr], []), 'pub.lisa.test': ([pub], []), 'six.lisa.test': ([], ['fd00::1'])}
     threads = [threading.Thread(target=serve, args=(a, p, path, t), daemon=True)
-               for a, p, t in ((addr, 8080, None), (pub, 8080, None), (addr, 8443, good), (pub, 8443, good),
+               for a, p, t in ((addr, 8080, None), (pub, 8080, None), (addr, 8443, good), (pub, 8443, good), (addr, 8445, good),
                                (addr, 8444, rogue))]
     threads += [threading.Thread(target=testpeer.dns, args=(addr, names), daemon=True),
                 threading.Thread(target=testpeer.dhcp, args=(ifname, addr, lease, path), daemon=True)]

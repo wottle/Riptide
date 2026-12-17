@@ -287,7 +287,7 @@ def n_stream(k):
 
 
 def n_resume(k):
-    """18 December 2026: https://peer/cut-rst/fujiterm/2 (200,000 bytes, the connection reset after 30,000 and again
+    """16 December 2026: https://peer/cut-rst/fujiterm/2 (200,000 bytes, the connection reset after 30,000 and again
     after 60,000; the card resumes each with a Range) read as Lisa Store reads it (FtStep: READs of 256 until what
     STATUS said is read, then STATUS; "0 waiting" is the end). The Lisa sees one answer, byte-exact."""
     k.room = SB

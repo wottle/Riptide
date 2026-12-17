@@ -89,7 +89,7 @@ if [ $r -ne 0 ]; then
     echo "--- the servers' log"; tail -n 15 "$work/peer.log"
     exit 1
 fi
-# 18 December 2026: the cut answer was resumed (one line each in the card's log), and the log is quiet by default
+# 16 December 2026: the cut answer was resumed (one line each in the card's log), and the log is quiet by default
 [ "$(grep -c 'fuji_http: resuming (try ' "$work/card.log")" = 2 ] ||
     { echo "fuji_run.sh: FAILED: not two resumes in the card's log"; grep fuji_http "$work/card.log"; exit 1; }
 [ "$(grep -c '^req 8443 GET /cut-rst/fujiterm/2 .* range=bytes=' "$work/peer.log")" = 2 ] ||
