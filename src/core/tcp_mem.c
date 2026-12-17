@@ -53,6 +53,8 @@ struct tcp_sock *tcp_first(void);
 u32 tcp_mem_walks;                     /* socket memory counted (tests) */
 static u32 mem_promised;                /* the windows offered, as packet buffers, at the last count */
 static u32 mem_receivers;               /* connections that received in the last second, then */
+static u32 mem_share;                   /* mem_high / mem_receivers, then */
+static u32 mem_bufs_at_count;           /* rt_buf_bytes_total() at the last count */
 static int receiving(const struct tcp_sock *tp, u32 now);
 static u32 window_cost(const struct tcp_sock *tp, u32 now, u32 share);
 
@@ -66,6 +68,8 @@ static u32 mem_count(void)
 	for (tp = tcp_first(); tp; tp = tp->all_next)
 		r += (u32)receiving(tp, now);
 	share = ((u32)sysctl_tcp_mem_high << 10) / RT_MAX(r, 1u);
+	mem_share = share;
+	mem_bufs_at_count = rt_buf_bytes_total();
 	for (tp = tcp_first(); tp; tp = tp->all_next) {
 		n += tp->rmem_alloc + tp->wmem_queued;
 		tp->mem_promise = window_cost(tp, now, share);
@@ -129,7 +133,8 @@ int tcp_mem_over_high(void)
 
 /* what a window of win bytes past rcv_nxt may take, as packet buffers
  * (truesize, not payload): segments of rcv_mss, a buffer each, the worst
- * case before the receive queue packs them */
+ * case before the receive queue packs them, for segments of 536 bytes or
+ * more (smaller ones are taken as 536) */
 static u32 seg_cost(const struct tcp_sock *tp, u32 *seg)
 {
 	/* rcv_mss is the peer's to set: no smaller than 536 bytes (or our
@@ -140,12 +145,13 @@ static u32 seg_cost(const struct tcp_sock *tp, u32 *seg)
 	return rt_buf_alloc_bytes(RT_BUF_HEADROOM + *seg + 96u) + (u32)sizeof(struct rt_buf);
 }
 
-/* a connection that is receiving: data in the last second, 64 KB of it
+/* a connection that is receiving: data in the last second, 16 KB of it
  * at least since it opened (an idle one's window is not counted: a dozen
- * kept-alive connections would leave a download nothing) */
+ * kept-alive connections would leave a download nothing; nor one that
+ * had only a request's answer) */
 static int receiving(const struct tcp_sock *tp, u32 now)
 {
-	return tp->ack.lrcvtime && now - tp->ack.lrcvtime < 1000u && tp->bytes_received >= 65536u;
+	return tp->ack.lrcvtime && now - tp->ack.lrcvtime < 1000u && tp->bytes_received >= 16384u;
 }
 
 /* the window it offers, as packet buffers: no more than its queues may
@@ -157,10 +163,24 @@ static u32 window_cost(const struct tcp_sock *tp, u32 now, u32 share)
 
 	if (!win || !receiving(tp, now))
 		return 0;
+	lim = lim > tp->rmem_alloc ? lim - tp->rmem_alloc : 0;
+	win = RT_MIN(win, lim);         /* a buffer holds more than a byte: no overflow below */
 	cost = seg_cost(tp, &seg);
 	cost *= win / seg + 1u;
-	lim = lim > tp->rmem_alloc ? lim - tp->rmem_alloc : 0;
 	return RT_MIN(RT_MIN(cost, lim), share);
+}
+
+/* tp offered a new window: its part of the count follows at once, so
+ * that the others' windows in the same millisecond see it */
+void tcp_mem_window_offered(struct tcp_sock *tp)
+{
+	u32 p;
+
+	if (!mem_share)
+		return;                 /* not counted yet */
+	p = window_cost(tp, tcp_jiffies(), mem_share);
+	mem_promised = mem_promised - RT_MIN(tp->mem_promise, mem_promised) + p;
+	tp->mem_promise = p;
 }
 
 /* how much of want (payload bytes past rcv_nxt) tp's window may offer:
@@ -168,16 +188,20 @@ static u32 window_cost(const struct tcp_sock *tp, u32 now, u32 share)
  * connections that receive offer are counted as taken (several downloads
  * share it, rather than each being offered all of it; none more than
  * an equal share), and always what keeps tp within
- * TCP_MEM_RCV_MIN. What is left comes from all packet buffers
- * (rt_buf_bytes_total(): an upper bound of the sockets', always current);
- * the other windows from tcp_mem_used()'s count, at most once a
- * millisecond below mem_pressure. */
+ * TCP_MEM_RCV_MIN. What is used is tcp_mem_used()'s count of the
+ * sockets' memory (at most once a millisecond below mem_pressure) and
+ * all packet buffers allocated since (a driver's receive pool, always
+ * allocated, is not counted); the other windows from the same count,
+ * kept current as each connection offers a new one. */
 u32 tcp_mem_rcv_room(const struct tcp_sock *tp, u32 want)
 {
-	u32 high = (u32)sysctl_tcp_mem_high << 10, used = rt_buf_bytes_total(), seg, cost, others, room, n, own;
+	u32 high = (u32)sysctl_tcp_mem_high << 10, used, bufs, seg, cost, others, room, n, own;
 
 	cost = seg_cost(tp, &seg);
-	tcp_mem_used();
+	used = tcp_mem_used();
+	bufs = rt_buf_bytes_total();
+	if (bufs > mem_bufs_at_count)
+		used += bufs - mem_bufs_at_count;       /* what came since the count */
 	others = mem_promised > tp->mem_promise ? mem_promised - tp->mem_promise : 0;
 	room = used < high && high - used > others ? (high - used - others) / cost : 0;
 	/* and no more than an equal share: the first to ask does not take it all */

@@ -26,7 +26,9 @@
  *     The limit is shared by the connections that may receive, holds
  *     for small segments (a buffer each), and costs no count of socket
  *     memory per segment while memory is low; a peer that sends the
- *     smallest segments does not starve the other connections;
+ *     smallest segments does not starve the other connections; a
+ *     driver's buffer pool does not narrow the windows; a drained
+ *     connection is never offered a zero window by the limit;
  *   - any SO_RCVBUF/SO_SNDBUF, even to the default size, fixes the
  *     buffer: auto-tuning leaves it alone (Linux SOCK_RCVBUF_LOCK).
  * SPDX-License-Identifier: GPL-2.0-only
@@ -572,7 +574,7 @@ static u32 mem_drops(void)
 static void window_within_memory(int n, u32 seglen, u16 port0, u32 wide, u32 after)
 {
 	struct rconn c[4];
-	u32 drops0 = mem_drops(), most = 0, open = 0;
+	u32 drops0 = mem_drops(), most = 0, open = 0, least;
 	s32 lo = sysctl_tcp_mem_low, pr = sysctl_tcp_mem_pressure, hi = sysctl_tcp_mem_high;
 	int i, k, still = 0, ok = 1;
 
@@ -590,10 +592,12 @@ static void window_within_memory(int n, u32 seglen, u16 port0, u32 wide, u32 aft
 		read_all(c, n);
 		advance(1);
 		fill_windows(c, n, seglen, 0);         /* the windows after the reads */
-		for (i = 0, open = 0; i < n; i++)
+		for (i = 0, open = 0, least = ~0u; i < n; i++) {
 			open += c[i].edge - c[i].pseq;
-		if (open >= 160000u)
-			break;
+			least = RT_MIN(least, c[i].rcvd);
+		}
+		if (open >= 160000u && least >= 81920u)
+			break;          /* downloads under way, not just opened */
 	}
 	CHECKV(open >= wide, "%d connections, %lu-byte segments: the windows opened to %lu only", n,
 	       (unsigned long)seglen, (unsigned long)open);
@@ -640,7 +644,7 @@ static void test_window_within_memory(void)
 	window_within_memory(1, 1400, 9107, 40000, 49152);
 	/* several downloads share what is left, rather than each being
 	 * offered all of it */
-	window_within_memory(3, 1400, 9110, 40000, 16384);
+	window_within_memory(3, 1400, 9110, 30000, 16384);
 	/* small segments (one TLS record each, a small MSS) may take a
 	 * buffer each: more memory a byte, so a smaller window */
 	window_within_memory(1, 300, 9114, 8000, 8000);
@@ -674,6 +678,93 @@ static void test_window_small_segment_peer(void)
 		CHECKV(most >= 32768u, "the small-segment peer starved the other window to %lu", (unsigned long)most);
 		close_fd(c[0].fd);
 		close_fd(c[1].fd);
+	}
+	sysctl_tcp_mem_low = lo;
+	sysctl_tcp_mem_pressure = pr;
+	sysctl_tcp_mem_high = hi;
+}
+
+/* packet buffers that are not a socket's (a driver's receive pool, half
+ * of mem_high or more on an Amiga) do not narrow the windows */
+static void test_window_ignores_driver_pools(void)
+{
+	static struct rt_buf *pool[72];
+	struct rconn c;
+	s32 lo = sysctl_tcp_mem_low, pr = sysctl_tcp_mem_pressure, hi = sysctl_tcp_mem_high;
+	u32 open = 0;
+	int k, np = 0;
+
+	sysctl_tcp_mem_low = 64;
+	sysctl_tcp_mem_pressure = 96;
+	sysctl_tcp_mem_high = 128;
+	advance(1000);
+	rt_lock();
+	while (np < 72 && rt_buf_bytes_total() < (120u << 10) && (pool[np] = rt_buf_alloc(0, 1700)) != NULL)
+		np++;
+	rt_unlock();
+	if (open_scaled(&c, 9123, 262144) == 0) {
+		for (k = 0; k < 200; k++) {
+			fill_windows(&c, 1, 1400, 40);
+			read_all(&c, 1);
+			advance(1);
+			fill_windows(&c, 1, 1400, 0);
+			if (c.edge - c.pseq > open)
+				open = c.edge - c.pseq;
+		}
+		printf("a driver pool of %lu KB: the window opened to %lu (socket memory %lu KB)\n",
+		       (unsigned long)(rt_buf_bytes_total() >> 10), (unsigned long)open,
+		       (unsigned long)(tcp_mem_used() >> 10));
+		CHECKV(open >= 40000u, "with %d pool buffers held the window opened to %lu only", np, (unsigned long)open);
+		close_fd(c.fd);
+	}
+	rt_lock();
+	while (np > 0)
+		rt_buf_free(pool[--np]);
+	rt_unlock();
+	sysctl_tcp_mem_low = lo;
+	sysctl_tcp_mem_pressure = pr;
+	sysctl_tcp_mem_high = hi;
+}
+
+/* a drained connection is never offered a zero window by the memory
+ * limit: with the memory taken (here by buffers allocated since the last
+ * count, as an Amiga's other traffic might), it still offers its own
+ * minimum, below full_space / 16 (a zero window would wait for the
+ * peer's backed-off probes) */
+static void test_window_drained_never_zero(void)
+{
+	static struct rt_buf *pool[96];
+	struct rconn c;
+	s32 lo = sysctl_tcp_mem_low, pr = sysctl_tcp_mem_pressure, hi = sysctl_tcp_mem_high;
+	u32 fresh = 0, full = 0, bufs = 0;
+	int k, np = 0;
+
+	sysctl_tcp_mem_low = 64;
+	sysctl_tcp_mem_pressure = 96;
+	sysctl_tcp_mem_high = 128;
+	advance(1000);
+	if (open_scaled(&c, 9124, 262144) == 0) {
+		for (k = 0; k < 100 && c.rcvd < 81920u; k++) {
+			fill_windows(&c, 1, 1400, 40);
+			read_all(&c, 1);
+			advance(1);
+		}
+		read_all(&c, 1);
+		CHECK(c.tp->rcvq_bytes == 0 && c.tp->ofo_bytes == 0);
+		rt_lock();
+		tcp_mem_used();         /* counted now: the buffers below come after */
+		while (np < 96 && rt_buf_bytes_total() < (136u << 10) && (pool[np] = rt_buf_alloc(0, 1700)) != NULL)
+			np++;
+		bufs = rt_buf_bytes_total();
+		fresh = __tcp_select_window(c.tp);
+		full = RT_MIN(c.tp->window_clamp, tcp_full_space(c.tp));
+		while (np > 0)
+			rt_buf_free(pool[--np]);
+		rt_unlock();
+		printf("a drained connection (full space %lu), %lu KB in buffers: it would offer %lu\n",
+		       (unsigned long)full, (unsigned long)(bufs >> 10), (unsigned long)fresh);
+		CHECKV(fresh >= 1400u && fresh < full / 16u, "the drained connection would offer %lu", (unsigned long)fresh);
+		close_fd(c.fd);
 	}
 	sysctl_tcp_mem_low = lo;
 	sysctl_tcp_mem_pressure = pr;
@@ -807,6 +898,8 @@ int main(void)
 	test_window_within_memory();
 	test_window_limit_cheap();
 	test_window_small_segment_peer();
+	test_window_ignores_driver_pools();
+	test_window_drained_never_zero();
 	test_rcvbuf_default_locks();
 	test_rcvbuf_lock_holds();
 

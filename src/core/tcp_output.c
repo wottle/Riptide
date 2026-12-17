@@ -165,6 +165,7 @@ u32 __tcp_select_window(struct tcp_sock *tp)
 	s32 full_space = (s32)RT_MIN(tp->window_clamp, tcp_full_space(tp));
 	s32 window;
 	u8 ws = tp->rx_opt.rcv_wscale;
+	int floor_ok = 0;
 
 	if (full_space <= 0)
 		return 0;
@@ -174,12 +175,19 @@ u32 __tcp_select_window(struct tcp_sock *tp)
 		mss = 1;
 	/* no more than socket memory can take below net.inet.tcp.mem_high
 	 * (tcp_mem.c): data dropped inside the window stalls the sender */
-	if (free_space > 0)
-		free_space = (s32)tcp_mem_rcv_room(tp, (u32)free_space);
+	if (free_space > 0) {
+		s32 room = (s32)tcp_mem_rcv_room(tp, (u32)free_space);
+		/* a drained connection the limit holds to its minimum still
+		 * offers it: a zero window would wait for the peer's probes */
+		if (room < free_space) {
+			free_space = room;
+			floor_ok = !tp->rcvq_bytes && !tp->ofo_bytes;
+		}
+	}
 	if (free_space < (full_space >> 1)) {
 		tp->ack.quick = 0;
 		free_space = (s32)(((u32)free_space >> ws) << ws);
-		if (free_space < (full_space >> 4) || free_space < mss)
+		if ((free_space < (full_space >> 4) && !floor_ok) || free_space < mss)
 			return 0;
 	}
 	if (free_space > (s32)tp->rcv_ssthresh)
@@ -217,6 +225,7 @@ static u16 tcp_select_window(struct tcp_sock *tp)
 	}
 	tp->rcv_wnd = new_win;
 	tp->rcv_wup = tp->rcv_nxt;
+	tcp_mem_window_offered(tp);
 	new_win = RT_MIN(new_win, TCP_MAX_WINDOW << ws);
 	new_win >>= ws;
 	if (new_win == 0) {
