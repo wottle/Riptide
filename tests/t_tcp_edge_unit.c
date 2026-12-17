@@ -22,7 +22,9 @@
  *     below net.inet.tcp.mem_high: a reader that stops after its window
  *     grew large gets no data in its window dropped (the sender would
  *     back off its retransmission timer while the window looks open, and
- *     stay silent long after the reader drains the queue).
+ *     stay silent long after the reader drains the queue);
+ *   - SO_RCVBUF/SO_SNDBUF set to the default size still fix the buffer:
+ *     auto-tuning leaves it alone (Linux SOCK_RCVBUF_LOCK).
  * SPDX-License-Identifier: GPL-2.0-only
  */
 #include "t_tcp_common.h"
@@ -577,6 +579,43 @@ out:
 	sysctl_tcp_mem_high = hi;
 }
 
+static void test_rcvbuf_default_locks(void)
+{
+	struct rt_sockaddr_in d = t_sa(PEER, 9108);
+	s32 rb = 0, sb = 0;
+	u32 l = sizeof(rb);
+	struct seg syn;
+	struct tcp_sock *tp;
+	int fd;
+
+	fd = rt_api_socket(&ctx, RT_AF_INET, RT_SOCK_STREAM, 0);
+	CHECK(fd >= 0);
+	CHECK(rt_api_getsockopt(&ctx, fd, RT_SOL_SOCKET, RT_SO_RCVBUF, &rb, &l) == 0);
+	l = sizeof(sb);
+	CHECK(rt_api_getsockopt(&ctx, fd, RT_SOL_SOCKET, RT_SO_SNDBUF, &sb, &l) == 0);
+	/* the sizes it already has */
+	CHECK(rt_api_setsockopt(&ctx, fd, RT_SOL_SOCKET, RT_SO_RCVBUF, &rb, sizeof(rb)) == 0);
+	CHECK(rt_api_setsockopt(&ctx, fd, RT_SOL_SOCKET, RT_SO_SNDBUF, &sb, sizeof(sb)) == 0);
+	t_set_nbio(&ctx, fd, 1);
+	drain();
+	CHECK(rt_api_connect(&ctx, fd, &d, sizeof(d)) == -RT_EINPROGRESS);
+	advance(1);
+	while (take(&syn) && !(syn.dport == 9108 && (syn.flags & F_SYN)))
+		;
+	inject(9108, syn.sport, F_SYN | F_ACK, PEER_ISN, syn.seq + 1, 0, 0, 0, 0);
+	advance(1);
+	drain();
+	tp = lookup(syn.sport, 9108);
+	CHECK(tp != NULL);
+	if (tp) {
+		CHECKV(tp->rcvbuf_locked && tp->rcvbuf == (u32)rb, "SO_RCVBUF %ld: locked %u, rcvbuf %lu", (long)rb,
+		       tp->rcvbuf_locked, (unsigned long)tp->rcvbuf);
+		CHECKV(tp->sndbuf_locked && tp->sndbuf == (u32)sb, "SO_SNDBUF %ld: locked %u, sndbuf %lu", (long)sb,
+		       tp->sndbuf_locked, (unsigned long)tp->sndbuf);
+	}
+	close_fd(fd);
+}
+
 int main(void)
 {
 	setvbuf(stdout, NULL, _IOLBF, 0);
@@ -604,6 +643,7 @@ int main(void)
 	test_ts_offset();
 	test_close_unread_rst();
 	test_window_within_memory();
+	test_rcvbuf_default_locks();
 
 	printf("%d checks, %d failures\n", checks, failures);
 	return failures ? 1 : 0;

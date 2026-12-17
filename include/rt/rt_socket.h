@@ -113,6 +113,7 @@ struct rt_socket {
 	u32  options;                 /* RT_SO_* boolean options (SOL_SOCKET) */
 	int  so_error;                /* pending error (positive errno) */
 	u8   linger_on;
+	u8   buf_set;                 /* RT_SOB_*: the program set SO_RCVBUF/SO_SNDBUF (even to the size it had) */
 	u16  linger_s;
 	u32  sndbuf;                  /* SO_SNDBUF (bytes) */
 	u32  rcvbuf;                  /* SO_RCVBUF (bytes) */
@@ -155,6 +156,8 @@ struct rt_socket {
 	u32  tx_ifindex;              /* 0: not known yet */
 	char prog[16];                /* the program that made it ("": Riptide itself, 0.23) */
 };
+#define RT_SOB_RCV       0x01     /* buf_set: SO_RCVBUF (Linux SOCK_RCVBUF_LOCK) */
+#define RT_SOB_SND       0x02     /* buf_set: SO_SNDBUF (Linux SOCK_SNDBUF_LOCK) */
 #define RT_SOQ_PRIO      0x01     /* the program set SO_PRIORITY */
 #define RT_SOQ_RULE_PRIO 0x02     /* priority from a rule */
 #define RT_SOQ_RULE_DSCP 0x04     /* rule_dscp is valid */

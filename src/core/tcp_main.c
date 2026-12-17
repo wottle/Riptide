@@ -708,7 +708,8 @@ void tcp_done(struct tcp_sock *tp)
 
 /* Pick up SOL_SOCKET state the socket layer stores in 'so'. A change of
  * so->rcvbuf/sndbuf we did not make ourselves is a user SO_RCVBUF/SNDBUF
- * and disables auto-tuning (Linux SOCK_RCVBUF_LOCK). */
+ * and disables auto-tuning (Linux SOCK_RCVBUF_LOCK); so is one that set
+ * the size the buffer already had (so->buf_set). */
 void tcp_sync_rcvbuf(struct tcp_sock *tp)
 {
 	struct rt_socket *so = tp->so;
@@ -716,7 +717,7 @@ void tcp_sync_rcvbuf(struct tcp_sock *tp)
 
 	if (!so)
 		return;
-	if (so->rcvbuf != tp->so_rcvbuf_seen) {
+	if (so->rcvbuf != tp->so_rcvbuf_seen || ((so->buf_set & RT_SOB_RCV) && !tp->rcvbuf_locked)) {
 		tp->rcvbuf = RT_MAX(so->rcvbuf, 2048u);
 		tp->so_rcvbuf_seen = so->rcvbuf;
 		tp->rcvbuf_locked = 1;
@@ -725,7 +726,7 @@ void tcp_sync_rcvbuf(struct tcp_sock *tp)
 			tp->window_clamp = RT_MAX(tp->rcvbuf, (u32)tp->advmss * 2u);
 		tcp_apply_window_limit(tp);
 	}
-	if (so->sndbuf != tp->so_sndbuf_seen) {
+	if (so->sndbuf != tp->so_sndbuf_seen || ((so->buf_set & RT_SOB_SND) && !tp->sndbuf_locked)) {
 		tp->sndbuf = RT_MAX(so->sndbuf, 2048u);
 		tp->so_sndbuf_seen = so->sndbuf;
 		tp->sndbuf_locked = 1;

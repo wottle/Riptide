@@ -1045,10 +1045,12 @@ static int sol_set(struct rt_socket *so, int name, const void *val, u32 len)
 		if (v < 512)
 			v = 512;
 		if (name == RT_SO_SNDBUF) {
+			so->buf_set |= RT_SOB_SND;
 			so->sndbuf = (u32)v;
 			if (so->sndlowat > so->sndbuf)
 				so->sndlowat = so->sndbuf;
 		} else {
+			so->buf_set |= RT_SOB_RCV;
 			so->rcvbuf = (u32)v;
 		}
 		return 0;
