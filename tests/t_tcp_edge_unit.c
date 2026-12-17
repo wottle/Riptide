@@ -23,8 +23,11 @@
  *     grew large gets no data in its window dropped (the sender would
  *     back off its retransmission timer while the window looks open, and
  *     stay silent long after the reader drains the queue);
- *   - SO_RCVBUF/SO_SNDBUF set to the default size still fix the buffer:
- *     auto-tuning leaves it alone (Linux SOCK_RCVBUF_LOCK).
+ *     The limit is shared by the connections that may receive, holds
+ *     for small segments (a buffer each), and costs no count of socket
+ *     memory per segment while memory is low;
+ *   - any SO_RCVBUF/SO_SNDBUF, even to the default size, fixes the
+ *     buffer: auto-tuning leaves it alone (Linux SOCK_RCVBUF_LOCK).
  * SPDX-License-Identifier: GPL-2.0-only
  */
 #include "t_tcp_common.h"
@@ -478,102 +481,195 @@ static void test_close_unread_rst(void)
 	drain();
 }
 
-/* the peer sends full segments up to the right edge of the window we
- * offer (at most `max` of them); the right edge from the ACKs captured */
-static u32 fill_window(u16 port, u16 lport, u32 una, u32 *pseq, u32 *edge, u8 ws, int max)
+/* a connection the scripted peer sends to, filling the window we offer */
+struct rconn {
+	int fd;
+	u16 port, lport;
+	u32 una, pseq, edge, rcvd;
+	u8 ws;
+	struct tcp_sock *tp;
+};
+
+/* an active open to PEER:port with window scaling on both sides and
+ * SO_RCVBUF rb (0: auto-tuned) */
+static int open_scaled(struct rconn *c, u16 port, s32 rb)
+{
+	struct rt_sockaddr_in d = t_sa(PEER, port);
+	struct seg syn;
+
+	memset(c, 0, sizeof(*c));
+	c->port = port;
+	c->fd = rt_api_socket(&ctx, RT_AF_INET, RT_SOCK_STREAM, 0);
+	CHECK(c->fd >= 0);
+	if (rb)
+		CHECK(rt_api_setsockopt(&ctx, c->fd, RT_SOL_SOCKET, RT_SO_RCVBUF, &rb, sizeof(rb)) == 0);
+	t_set_nbio(&ctx, c->fd, 1);
+	drain();
+	CHECK(rt_api_connect(&ctx, c->fd, &d, sizeof(d)) == -RT_EINPROGRESS);
+	advance(1);
+	while (take(&syn) && !(syn.dport == port && (syn.flags & F_SYN)))
+		;
+	CHECK(syn.dport == port && (syn.flags & F_SYN));
+	syn_wscale = 1 + 7;
+	inject(port, syn.sport, F_SYN | F_ACK, PEER_ISN, syn.seq + 1, 0, 0, 0, 0);
+	syn_wscale = 0;
+	advance(1);
+	drain();
+	c->lport = syn.sport;
+	c->tp = lookup(syn.sport, port);
+	CHECK(c->tp != NULL);
+	if (!c->tp)
+		return -1;
+	c->ws = c->tp->rx_opt.rcv_wscale;
+	c->una = syn.seq + 1;
+	c->pseq = PEER_ISN + 1;
+	c->edge = c->pseq + c->tp->rcv_wnd;
+	return 0;
+}
+
+/* the peer sends segments of seglen up to the right edge of each
+ * connection's window (at most max each); the edges from our ACKs */
+static u32 fill_windows(struct rconn *c, int n, u32 seglen, int max)
 {
 	struct seg s;
 	u32 sent = 0;
+	int i, k;
 
-	while (max-- > 0 && rt_seq_before(*pseq + 1400, *edge + 1)) {
-		inject(port, lport, F_ACK, *pseq, una, 1400, 0, 0, 0);
-		*pseq += 1400;
-		sent += 1400;
-	}
+	for (i = 0; i < n; i++)
+		for (k = 0; k < max && rt_seq_before(c[i].pseq + seglen, c[i].edge + 1); k++) {
+			inject(c[i].port, c[i].lport, F_ACK, c[i].pseq, c[i].una, seglen, 0, 0, 0);
+			c[i].pseq += seglen;
+			sent += seglen;
+		}
 	advance(1);
 	while (take(&s))
-		if (s.flags & F_ACK && rt_seq_after(s.ack + ((u32)s.win << ws), *edge))
-			*edge = s.ack + ((u32)s.win << ws);
+		for (i = 0; i < n; i++)
+			if (s.sport == c[i].lport && (s.flags & F_ACK) &&
+			    rt_seq_after(s.ack + ((u32)s.win << c[i].ws), c[i].edge))
+				c[i].edge = s.ack + ((u32)s.win << c[i].ws);
 	return sent;
+}
+
+static void read_all(struct rconn *c, int n)
+{
+	static u8 buf[16384];
+	int i, r;
+
+	for (i = 0; i < n; i++)
+		while ((r = rt_api_recv(&ctx, c[i].fd, buf, sizeof(buf), 0)) > 0)
+			c[i].rcvd += (u32)r;
+}
+
+static u32 mem_drops(void)
+{
+	return rt_tcpstat.TCPMemLimitDrops + rt_tcpstat.TCPRcvQDrop + rt_tcpstat.TCPOFODrop;
+}
+
+/* n connections with 256 KB buffers and 128 KB of socket memory (the
+ * Lisa card's numbers, halved): their readers read while the windows
+ * open wide, then stop, and the peer fills what is offered, no more */
+static void window_within_memory(int n, u32 seglen, u16 port0, u32 wide, u32 after)
+{
+	struct rconn c[4];
+	u32 drops0 = mem_drops(), most = 0, open = 0;
+	s32 lo = sysctl_tcp_mem_low, pr = sysctl_tcp_mem_pressure, hi = sysctl_tcp_mem_high;
+	int i, k, still = 0, ok = 1;
+
+	sysctl_tcp_mem_low = 64;
+	sysctl_tcp_mem_pressure = 96;
+	sysctl_tcp_mem_high = 128;
+	advance(1000);          /* the connections of the tests before are idle */
+	for (i = 0; i < n; i++)
+		if (open_scaled(&c[i], (u16)(port0 + i), 262144) < 0)
+			ok = 0;
+	if (!ok)
+		goto out;
+	for (k = 0; k < 400; k++) {
+		fill_windows(c, n, seglen, 40);
+		read_all(c, n);
+		advance(1);
+		for (i = 0, open = 0; i < n; i++)
+			open += c[i].edge - c[i].pseq;
+		if (open >= 160000u)
+			break;
+	}
+	CHECKV(open >= wide, "%d connections, %lu-byte segments: the windows opened to %lu only", n,
+	       (unsigned long)seglen, (unsigned long)open);
+	for (k = 0; k < 2000 && still < 5; k++) {
+		still = fill_windows(c, n, seglen, 40) ? 0 : still + 1;
+		if (tcp_mem_used() > most)
+			most = tcp_mem_used();
+	}
+	printf("window within memory, %d connection(s), %lu-byte segments: up to %lu KB of socket memory "
+	       "(high %ld KB), drops %lu\n", n, (unsigned long)seglen, (unsigned long)(most >> 10),
+	       (long)sysctl_tcp_mem_high, (unsigned long)(mem_drops() - drops0));
+	CHECKV(mem_drops() == drops0, "%d connections, %lu-byte segments: %lu segments in the offered windows dropped",
+	       n, (unsigned long)seglen, (unsigned long)(mem_drops() - drops0));
+	for (i = 0; i < n; i++) {
+		CHECKV(c[i].tp->rcv_nxt == c[i].pseq, "conn %d: rcv_nxt behind what was sent in the window by %lu", i,
+		       (unsigned long)(c[i].pseq - c[i].tp->rcv_nxt));
+		CHECKV(c[i].edge - c[i].pseq < seglen, "conn %d: the window stayed %lu bytes open", i,
+		       (unsigned long)(c[i].edge - c[i].pseq));
+	}
+	/* the readers drain it all: window updates open the windows again
+	 * (the peer's window probes for those that read while the others
+	 * still held the memory) */
+	read_all(c, n);
+	advance(1);
+	for (i = 0; i < n; i++)
+		inject(c[i].port, c[i].lport, F_ACK, c[i].pseq - 1, c[i].una, 0, 0, 0, 0);
+	fill_windows(c, n, seglen, 0);
+	for (i = 0; i < n; i++) {
+		CHECKV(c[i].edge - c[i].pseq >= after, "conn %d: after the read the window is %lu", i,
+		       (unsigned long)(c[i].edge - c[i].pseq));
+		CHECK(c[i].rcvd == c[i].tp->rcv_nxt - (PEER_ISN + 1));
+	}
+out:
+	for (i = 0; i < n; i++)
+		if (c[i].fd >= 0)
+			close_fd(c[i].fd);
+	sysctl_tcp_mem_low = lo;
+	sysctl_tcp_mem_pressure = pr;
+	sysctl_tcp_mem_high = hi;
 }
 
 static void test_window_within_memory(void)
 {
-	static u8 buf[16384];
-	struct rt_sockaddr_in d = t_sa(PEER, 9107);
-	s32 rb = 262144;
-	struct seg syn;
-	struct tcp_sock *tp;
-	u32 pseq = PEER_ISN + 1, edge, una, rcvd = 0, most = 0;
-	u32 drops0 = rt_tcpstat.TCPMemLimitDrops + rt_tcpstat.TCPRcvQDrop + rt_tcpstat.TCPOFODrop;
-	s32 lo = sysctl_tcp_mem_low, pr = sysctl_tcp_mem_pressure, hi = sysctl_tcp_mem_high;
-	int fd, i, r, still = 0;
-	u8 ws;
+	window_within_memory(1, 1400, 9107, 40000, 49152);
+	/* several downloads share what is left, rather than each being
+	 * offered all of it */
+	window_within_memory(3, 1400, 9110, 40000, 16384);
+	/* small segments (one TLS record each, a small MSS) may take a
+	 * buffer each: more memory a byte, so a smaller window */
+	window_within_memory(1, 300, 9114, 8000, 8000);
+}
 
-	/* the Lisa card's numbers, halved: a 256 KB buffer, 128 KB of socket memory */
+/* the memory limit costs nothing while memory is low: a connection with
+ * a buffer as large as mem_high does not count socket memory for every
+ * segment (at most once a millisecond) */
+static void test_window_limit_cheap(void)
+{
+	struct rconn c;
+	s32 lo = sysctl_tcp_mem_low, pr = sysctl_tcp_mem_pressure, hi = sysctl_tcp_mem_high;
+	u32 w0;
+
 	sysctl_tcp_mem_low = 64;
 	sysctl_tcp_mem_pressure = 96;
 	sysctl_tcp_mem_high = 128;
-	fd = rt_api_socket(&ctx, RT_AF_INET, RT_SOCK_STREAM, 0);
-	CHECK(fd >= 0);
-	CHECK(rt_api_setsockopt(&ctx, fd, RT_SOL_SOCKET, RT_SO_RCVBUF, &rb, sizeof(rb)) == 0);
-	t_set_nbio(&ctx, fd, 1);
-	drain();
-	CHECK(rt_api_connect(&ctx, fd, &d, sizeof(d)) == -RT_EINPROGRESS);
-	advance(1);
-	while (take(&syn) && !(syn.dport == 9107 && (syn.flags & F_SYN)))
-		;
-	CHECK(syn.dport == 9107 && (syn.flags & F_SYN));
-	syn_wscale = 1 + 7;
-	inject(9107, syn.sport, F_SYN | F_ACK, PEER_ISN, syn.seq + 1, 0, 0, 0, 0);
-	syn_wscale = 0;
-	advance(1);
-	drain();
-	tp = lookup(syn.sport, 9107);
-	CHECK(tp != NULL);
-	if (!tp)
-		goto out;
-	ws = tp->rx_opt.rcv_wscale;
-	CHECKV(ws > 0, "window scale %u", ws);
-	una = syn.seq + 1;
-	edge = pseq + tp->rcv_wnd;
-
-	/* a reader as fast as the link: the window opens wide (beyond what
-	 * the memory can hold, without the limit) */
-	for (i = 0; i < 400 && edge - pseq < 160000u; i++) {
-		fill_window(9107, syn.sport, una, &pseq, &edge, ws, 40);
-		while ((r = rt_api_recv(&ctx, fd, buf, sizeof(buf), 0)) > 0)
-			rcvd += (u32)r;
-		advance(1);
+	if (open_scaled(&c, 9118, 262144) == 0) {
+		int k;
+		w0 = tcp_mem_walks;
+		/* 400 segments (560 KB), read as they come: 10 milliseconds */
+		for (k = 0; k < 10; k++) {
+			fill_windows(&c, 1, 1400, 40);
+			read_all(&c, 1);
+		}
+		CHECKV(tcp_mem_walks - w0 <= 30, "socket memory counted %lu times for 400 segments",
+		       (unsigned long)(tcp_mem_walks - w0));
+		printf("window limit: socket memory counted %lu times for 400 segments in 10 ms\n",
+		       (unsigned long)(tcp_mem_walks - w0));
+		close_fd(c.fd);
 	}
-	CHECKV(edge - pseq >= 40000u, "the window opened to %lu only", (unsigned long)(edge - pseq));
-
-	/* the reader stops: the peer fills what is offered, no more */
-	for (i = 0; i < 400 && still < 5; i++) {
-		u32 n = fill_window(9107, syn.sport, una, &pseq, &edge, ws, 40);
-		still = n ? 0 : still + 1;
-		if (tcp_mem_used() > most)
-			most = tcp_mem_used();
-	}
-	printf("window within memory: %lu KB queued, up to %lu KB of socket memory (high %ld KB), drops %lu\n",
-	       (unsigned long)(tp->rcvq_bytes >> 10), (unsigned long)(most >> 10), (long)sysctl_tcp_mem_high,
-	       (unsigned long)(rt_tcpstat.TCPMemLimitDrops + rt_tcpstat.TCPRcvQDrop + rt_tcpstat.TCPOFODrop - drops0));
-	CHECKV(rt_tcpstat.TCPMemLimitDrops + rt_tcpstat.TCPRcvQDrop + rt_tcpstat.TCPOFODrop == drops0,
-	       "%lu segments in the offered window dropped",
-	       (unsigned long)(rt_tcpstat.TCPMemLimitDrops + rt_tcpstat.TCPRcvQDrop + rt_tcpstat.TCPOFODrop - drops0));
-	CHECKV(tp->rcv_nxt == pseq, "rcv_nxt %lu behind what was sent in the window by %lu", (unsigned long)tp->rcv_nxt,
-	       (unsigned long)(pseq - tp->rcv_nxt));
-	CHECKV(edge - pseq < 1400u, "the window stayed %lu bytes open", (unsigned long)(edge - pseq));
-
-	/* the reader drains it all: a window update opens the window again */
-	while ((r = rt_api_recv(&ctx, fd, buf, sizeof(buf), 0)) > 0)
-		rcvd += (u32)r;
-	advance(1);
-	fill_window(9107, syn.sport, una, &pseq, &edge, ws, 0);
-	CHECKV(edge - pseq >= 65536u, "after the read the window is %lu", (unsigned long)(edge - pseq));
-	CHECK(rcvd == tp->rcv_nxt - (PEER_ISN + 1));
-out:
-	close_fd(fd);
 	sysctl_tcp_mem_low = lo;
 	sysctl_tcp_mem_pressure = pr;
 	sysctl_tcp_mem_high = hi;
@@ -616,6 +712,36 @@ static void test_rcvbuf_default_locks(void)
 	close_fd(fd);
 }
 
+/* the lock holds: a fast reader does not grow a buffer set to its
+ * default size, as it grows one left alone */
+static u32 rcvbuf_after_fast_reads(u16 port, s32 rb)
+{
+	struct rconn c;
+	u32 got = 0;
+	int k;
+
+	if (open_scaled(&c, port, rb) < 0)
+		return 0;
+	for (k = 0; k < 300; k++) {
+		fill_windows(&c, 1, 1400, 40);
+		read_all(&c, 1);
+		advance(2);
+	}
+	got = c.tp->rcvbuf;
+	close_fd(c.fd);
+	return got;
+}
+
+static void test_rcvbuf_lock_holds(void)
+{
+	u32 free_buf = rcvbuf_after_fast_reads(9119, 0), locked = rcvbuf_after_fast_reads(9120, 65536);
+
+	printf("a fast reader: rcvbuf %lu auto-tuned, %lu with SO_RCVBUF 65536 (the default)\n",
+	       (unsigned long)free_buf, (unsigned long)locked);
+	CHECKV(free_buf > 65536u, "the control did not grow: %lu", (unsigned long)free_buf);
+	CHECKV(locked == 65536u, "SO_RCVBUF 65536 grew to %lu", (unsigned long)locked);
+}
+
 int main(void)
 {
 	setvbuf(stdout, NULL, _IOLBF, 0);
@@ -643,7 +769,9 @@ int main(void)
 	test_ts_offset();
 	test_close_unread_rst();
 	test_window_within_memory();
+	test_window_limit_cheap();
 	test_rcvbuf_default_locks();
+	test_rcvbuf_lock_holds();
 
 	printf("%d checks, %d failures\n", checks, failures);
 	return failures ? 1 : 0;

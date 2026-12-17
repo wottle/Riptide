@@ -297,7 +297,8 @@ answers of any size go through:
   segments inside it, the sender's retransmission timer backed off while the reader was held, and
   after the pause the sender stayed silent for 8 s and more (2 runs in 4 of the 2 MiB test with a 32 s
   pause; the 8 s stall rule then resumed it). That was a likely cause of the Pi 3's download that
-  stopped at 65%.
+  stopped at 65%. Any `SO_RCVBUF` fixes the buffer, even to the size it had (as in Linux); before, 64 KiB,
+  the default, left it auto-tuned.
 - The responder's log (16 December 2026): a line per packet (`<- dev .. cmd ..`), per STATUS answer
   (`STATUS -> ...`) and per poll of the clock, adapter or WiFi only when it is asked for: the host
   build's `-v` (`riptide-lisacard -v`; lisarun's card at INFO), or a card built with

@@ -706,10 +706,11 @@ void tcp_done(struct tcp_sock *tp)
 
 /* ---- buffer sizing ---- */
 
-/* Pick up SOL_SOCKET state the socket layer stores in 'so'. A change of
- * so->rcvbuf/sndbuf we did not make ourselves is a user SO_RCVBUF/SNDBUF
- * and disables auto-tuning (Linux SOCK_RCVBUF_LOCK); so is one that set
- * the size the buffer already had (so->buf_set). */
+/* Pick up SOL_SOCKET state the socket layer stores in 'so'. Any
+ * SO_RCVBUF/SO_SNDBUF the program set, even to the size the buffer
+ * already had (so->buf_set), fixes the buffer and disables auto-tuning,
+ * as Linux's SOCK_RCVBUF_LOCK/SOCK_SNDBUF_LOCK do; so does a change of
+ * so->rcvbuf/sndbuf we did not make ourselves. */
 void tcp_sync_rcvbuf(struct tcp_sock *tp)
 {
 	struct rt_socket *so = tp->so;

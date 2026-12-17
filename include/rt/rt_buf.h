@@ -115,6 +115,7 @@ struct rt_buf_stats {
 void rt_buf_get_stats(struct rt_buf_stats *st);
 /* bytes of all allocated buffers and their headers (cheap) */
 u32 rt_buf_bytes_total(void);
+u32 rt_buf_alloc_bytes(u32 need);       /* what rt_buf_alloc() takes for need bytes, without struct rt_buf */
 /* Global cap on buffer memory (bytes); allocation fails beyond it. 0=none */
 void rt_buf_set_limit(u32 bytes);
 

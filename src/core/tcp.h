@@ -331,6 +331,7 @@ struct tcp_sock {
 	struct tcp_sock *batch_next;
 	u8  tlp_retrans;
 	u8  rcvbuf_locked, sndbuf_locked;
+	u32 mem_promise;                  /* tcp_mem.c: the window offered, as packet buffers, at the last count */
 	u8  tos, ttl;
 	u8  pingpong;
 	u8  user_keepcnt;
@@ -541,6 +542,7 @@ int  tcp_mem_over_high(void);
 u32  tcp_mem_used(void);              /* bytes */
 u32  tcp_rmem_max_now(void);          /* net.inet.tcp.rmem_max, less under pressure */
 u32  tcp_mem_rcv_room(const struct tcp_sock *tp, u32 want);
+extern u32 tcp_mem_walks;            /* socket memory counted (tests) */
 void tcp_mem_init(void);
 static inline int tcp_mem_rcv_blocked(const struct tcp_sock *tp, u32 size)
 {

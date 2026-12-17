@@ -100,23 +100,27 @@ static struct rt_buf *buf_get(u32 alloc, int cl)
 	return b;
 }
 
+/* the bytes a buffer of need bytes (headroom and data) allocates */
+u32 rt_buf_alloc_bytes(u32 need)
+{
+	if (need <= class_size[0])
+		return class_size[0];
+	if (need <= class_size[1])
+		return class_size[1];
+	return (need + 7u) & ~7u;
+}
+
 struct rt_buf *rt_buf_alloc(u32 headroom, u32 size)
 {
 	struct rt_buf *b;
-	u32 need, alloc;
+	u32 alloc;
 
 	/* Reject absurd sizes before they can overflow the sums below. */
 	if (headroom > 0x100000u || size > 0x1000000u) {
 		buf_stats.failures++;
 		return NULL;
 	}
-	need = headroom + size;
-	if (need <= class_size[0])
-		alloc = class_size[0];
-	else if (need <= class_size[1])
-		alloc = class_size[1];
-	else
-		alloc = (need + 7u) & ~7u;
+	alloc = rt_buf_alloc_bytes(headroom + size);
 	b = buf_get(alloc, buf_class(alloc));
 	if (b)
 		buf_reset(b, headroom);

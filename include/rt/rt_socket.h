@@ -113,7 +113,7 @@ struct rt_socket {
 	u32  options;                 /* RT_SO_* boolean options (SOL_SOCKET) */
 	int  so_error;                /* pending error (positive errno) */
 	u8   linger_on;
-	u8   buf_set;                 /* RT_SOB_*: the program set SO_RCVBUF/SO_SNDBUF (even to the size it had) */
+	u8   buf_set;                 /* RT_SOB_*: any SO_RCVBUF/SO_SNDBUF, even to the size it had, fixes the buffer */
 	u16  linger_s;
 	u32  sndbuf;                  /* SO_SNDBUF (bytes) */
 	u32  rcvbuf;                  /* SO_RCVBUF (bytes) */

@@ -310,6 +310,7 @@ struct rt_socket *rt_sock_new_child(struct rt_socket *l)
 	ch->linger_s = l->linger_s;
 	ch->sndbuf = l->sndbuf;
 	ch->rcvbuf = l->rcvbuf;
+	ch->buf_set = l->buf_set;
 	ch->sndlowat = l->sndlowat;
 	ch->rcvlowat = l->rcvlowat;
 	ch->sndtimeo_ms = l->sndtimeo_ms;
