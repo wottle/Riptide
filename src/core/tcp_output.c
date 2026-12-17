@@ -172,6 +172,10 @@ u32 __tcp_select_window(struct tcp_sock *tp)
 		mss = full_space;
 	if (mss <= 0)
 		mss = 1;
+	/* no more than socket memory can take below net.inet.tcp.mem_high
+	 * (tcp_mem.c): data dropped inside the window stalls the sender */
+	if (free_space > 0)
+		free_space = (s32)tcp_mem_rcv_room(tp, (u32)free_space);
 	if (free_space < (full_space >> 1)) {
 		tp->ack.quick = 0;
 		free_space = (s32)(((u32)free_space >> ws) << ws);

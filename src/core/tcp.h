@@ -540,6 +540,7 @@ int  tcp_under_memory_pressure(void);
 int  tcp_mem_over_high(void);
 u32  tcp_mem_used(void);              /* bytes */
 u32  tcp_rmem_max_now(void);          /* net.inet.tcp.rmem_max, less under pressure */
+u32  tcp_mem_rcv_room(const struct tcp_sock *tp, u32 want);
 void tcp_mem_init(void);
 static inline int tcp_mem_rcv_blocked(const struct tcp_sock *tp, u32 size)
 {

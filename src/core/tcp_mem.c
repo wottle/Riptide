@@ -17,6 +17,15 @@
  *                 retransmits) and writers wait; windows are clamped to
  *                 four segments.
  *
+ * Near mem_high a receive window offers no more than the memory left
+ * below it can hold (tcp_mem_rcv_room()): data inside an offered window
+ * that has to be dropped makes the sender back off its retransmission
+ * timer while the window looks open, and a reader that pauses (the Lisa
+ * card's, behind a 1.9 KB/s Lisa) would find it silent for many seconds
+ * after it drained the queue. A window that runs into the limit closes
+ * instead, and the sender's persist timer and our window update when the
+ * reader makes room reopen it.
+ *
  * The defaults follow the free memory when the stack starts: a quarter
  * of it for mem_high, a sixth and an eighth for mem_pressure and mem_low
  * (Chip RAM only: of what is left after 256 KB for the display and the
@@ -40,25 +49,32 @@ static u32 pressure_start;
 
 struct tcp_sock *tcp_first(void);
 
-u32 tcp_mem_used(void)
+static u32 mem_count(void)
 {
-	u32 now = tcp_jiffies(), n = 0;
+	u32 n = 0;
 	struct tcp_sock *tp;
 	struct rt_socket *so;
 
-	/* near the limits every check counts again (loopback moves hundreds
-	 * of KB in a millisecond) */
-	if (used_valid && now == used_stamp && used_bytes >> 10 < (u32)sysctl_tcp_mem_pressure)
-		return used_bytes;
 	for (tp = tcp_first(); tp; tp = tp->all_next)
 		n += tp->rmem_alloc + tp->wmem_queued;
 	for (so = rt_all_sockets; so; so = so->next_all)
 		if (so->type != RT_SOCK_STREAM)
 			n += so->rcvq.bytes + so->rcvq.qlen * (u32)sizeof(struct rt_buf);
-	used_bytes = n;
+	return n;
+}
+
+u32 tcp_mem_used(void)
+{
+	u32 now = tcp_jiffies();
+
+	/* near the limits every check counts again (loopback moves hundreds
+	 * of KB in a millisecond) */
+	if (used_valid && now == used_stamp && used_bytes >> 10 < (u32)sysctl_tcp_mem_pressure)
+		return used_bytes;
+	used_bytes = mem_count();
 	used_stamp = now;
 	used_valid = 1;
-	return n;
+	return used_bytes;
 }
 
 /* all packet buffers are below kb: so are the sockets' */
@@ -93,6 +109,31 @@ int tcp_mem_over_high(void)
 	if (below(sysctl_tcp_mem_high))
 		return 0;
 	return (tcp_mem_used() >> 10) >= (u32)sysctl_tcp_mem_high;
+}
+
+/* how much of want (payload bytes past rcv_nxt) tp's window may offer:
+ * all of it while socket memory is far below mem_high; near it, what the
+ * memory left can hold as segments like those queued (truesize, a buffer
+ * each, not payload), and always what keeps tp within TCP_MEM_RCV_MIN */
+u32 tcp_mem_rcv_room(const struct tcp_sock *tp, u32 want)
+{
+	u32 high = (u32)sysctl_tcp_mem_high << 10, used = rt_buf_bytes_total(), room, data, own;
+
+	/* all packet buffers (an upper bound) leave room for want twice over */
+	if (used < high && high - used >= 2u * want)
+		return want;
+	/* counted now, not tcp_mem_used()'s count from earlier in this
+	 * millisecond: a burst of segments arrives within one */
+	used = mem_count();
+	room = used < high ? high - used : 0;
+	own = TCP_MEM_RCV_MIN > tp->rmem_alloc ? TCP_MEM_RCV_MIN - tp->rmem_alloc : 0;
+	room = RT_MAX(room, own);
+	data = tp->rcvq_bytes + tp->ofo_bytes;
+	if (tp->rmem_alloc >= 8192u && data && data < tp->rmem_alloc)
+		room = (u32)(((u64)room * data) / tp->rmem_alloc);
+	else
+		room >>= 1;             /* nothing to go by: a buffer each 1.5 KB segment, twice its size */
+	return RT_MIN(room, want);
 }
 
 u32 tcp_rmem_max_now(void)

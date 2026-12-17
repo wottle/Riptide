@@ -17,7 +17,12 @@
  *   - the timestamp offset differs per connection, not per host pair
  *     (Linux 165573e41f2f);
  *   - closing a socket with unread received data sends a RST from the
- *     connection's own port (not port 0) at SND.NXT (RFC 2525 2.17).
+ *     connection's own port (not port 0) at SND.NXT (RFC 2525 2.17);
+ *   - the receive window never offers more than socket memory can hold
+ *     below net.inet.tcp.mem_high: a reader that stops after its window
+ *     grew large gets no data in its window dropped (the sender would
+ *     back off its retransmission timer while the window looks open, and
+ *     stay silent long after the reader drains the queue).
  * SPDX-License-Identifier: GPL-2.0-only
  */
 #include "t_tcp_common.h"
@@ -46,6 +51,8 @@ static int fake_output(struct rt_netif *nif, struct rt_buf *b, const u8 *dsthw, 
 	return 0;
 }
 
+static u8 syn_wscale;        /* nonzero: the peer's SYN offers window scaling, shift syn_wscale - 1 */
+
 static void advance(u32 ms)
 {
 	while (ms) {
@@ -66,6 +73,7 @@ struct seg {
 	u16 sport, dport;
 	u32 seq, ack, len;
 	u32 tsval, tsecr;
+	u16 win;
 	u8 ts;
 };
 
@@ -88,6 +96,7 @@ static int take(struct seg *s)
 		s->ack = rt_get_be32(th + 8);
 		doff = (u32)(th[12] >> 4) * 4;
 		s->flags = th[13];
+		s->win = rt_get_be16(th + 14);
 		s->len = rt_get_be16(b->data + 2) - ihl - doff;
 		for (i = 20; i + 1 < doff;) {
 			if (th[i] == 0)
@@ -123,7 +132,7 @@ static void inject(u16 sport, u16 dport, u8 flags, u32 seq, u32 ack, u32 len,
                    int ts, u32 tsval, u32 tsecr)
 {
 	struct rt_iphdr ip;
-	u32 opt = ((flags & F_SYN) ? 4 : 0) + (ts ? 12 : 0), o = 20;
+	u32 opt = ((flags & F_SYN) ? (syn_wscale ? 8 : 4) : 0) + (ts ? 12 : 0), o = 20;
 	struct rt_buf *b = rt_buf_alloc(RT_BUF_HEADROOM, 20 + opt + len);
 	u8 *th;
 
@@ -143,6 +152,13 @@ static void inject(u16 sport, u16 dport, u8 flags, u32 seq, u32 ack, u32 len,
 		th[o + 1] = 4;
 		rt_put_be16(th + o + 2, 1400);
 		o += 4;
+		if (syn_wscale) {
+			th[o] = 1;
+			th[o + 1] = 3;
+			th[o + 2] = 3;
+			th[o + 3] = (u8)(syn_wscale - 1);
+			o += 4;
+		}
 	}
 	if (ts) {
 		th[o] = 1;
@@ -460,6 +476,107 @@ static void test_close_unread_rst(void)
 	drain();
 }
 
+/* the peer sends full segments up to the right edge of the window we
+ * offer (at most `max` of them); the right edge from the ACKs captured */
+static u32 fill_window(u16 port, u16 lport, u32 una, u32 *pseq, u32 *edge, u8 ws, int max)
+{
+	struct seg s;
+	u32 sent = 0;
+
+	while (max-- > 0 && rt_seq_before(*pseq + 1400, *edge + 1)) {
+		inject(port, lport, F_ACK, *pseq, una, 1400, 0, 0, 0);
+		*pseq += 1400;
+		sent += 1400;
+	}
+	advance(1);
+	while (take(&s))
+		if (s.flags & F_ACK && rt_seq_after(s.ack + ((u32)s.win << ws), *edge))
+			*edge = s.ack + ((u32)s.win << ws);
+	return sent;
+}
+
+static void test_window_within_memory(void)
+{
+	static u8 buf[16384];
+	struct rt_sockaddr_in d = t_sa(PEER, 9107);
+	s32 rb = 262144;
+	struct seg syn;
+	struct tcp_sock *tp;
+	u32 pseq = PEER_ISN + 1, edge, una, rcvd = 0, most = 0;
+	u32 drops0 = rt_tcpstat.TCPMemLimitDrops + rt_tcpstat.TCPRcvQDrop + rt_tcpstat.TCPOFODrop;
+	s32 lo = sysctl_tcp_mem_low, pr = sysctl_tcp_mem_pressure, hi = sysctl_tcp_mem_high;
+	int fd, i, r, still = 0;
+	u8 ws;
+
+	/* the Lisa card's numbers, halved: a 256 KB buffer, 128 KB of socket memory */
+	sysctl_tcp_mem_low = 64;
+	sysctl_tcp_mem_pressure = 96;
+	sysctl_tcp_mem_high = 128;
+	fd = rt_api_socket(&ctx, RT_AF_INET, RT_SOCK_STREAM, 0);
+	CHECK(fd >= 0);
+	CHECK(rt_api_setsockopt(&ctx, fd, RT_SOL_SOCKET, RT_SO_RCVBUF, &rb, sizeof(rb)) == 0);
+	t_set_nbio(&ctx, fd, 1);
+	drain();
+	CHECK(rt_api_connect(&ctx, fd, &d, sizeof(d)) == -RT_EINPROGRESS);
+	advance(1);
+	while (take(&syn) && !(syn.dport == 9107 && (syn.flags & F_SYN)))
+		;
+	CHECK(syn.dport == 9107 && (syn.flags & F_SYN));
+	syn_wscale = 1 + 7;
+	inject(9107, syn.sport, F_SYN | F_ACK, PEER_ISN, syn.seq + 1, 0, 0, 0, 0);
+	syn_wscale = 0;
+	advance(1);
+	drain();
+	tp = lookup(syn.sport, 9107);
+	CHECK(tp != NULL);
+	if (!tp)
+		goto out;
+	ws = tp->rx_opt.rcv_wscale;
+	CHECKV(ws > 0, "window scale %u", ws);
+	una = syn.seq + 1;
+	edge = pseq + tp->rcv_wnd;
+
+	/* a reader as fast as the link: the window opens wide (beyond what
+	 * the memory can hold, without the limit) */
+	for (i = 0; i < 400 && edge - pseq < 160000u; i++) {
+		fill_window(9107, syn.sport, una, &pseq, &edge, ws, 40);
+		while ((r = rt_api_recv(&ctx, fd, buf, sizeof(buf), 0)) > 0)
+			rcvd += (u32)r;
+		advance(1);
+	}
+	CHECKV(edge - pseq >= 40000u, "the window opened to %lu only", (unsigned long)(edge - pseq));
+
+	/* the reader stops: the peer fills what is offered, no more */
+	for (i = 0; i < 400 && still < 5; i++) {
+		u32 n = fill_window(9107, syn.sport, una, &pseq, &edge, ws, 40);
+		still = n ? 0 : still + 1;
+		if (tcp_mem_used() > most)
+			most = tcp_mem_used();
+	}
+	printf("window within memory: %lu KB queued, up to %lu KB of socket memory (high %ld KB), drops %lu\n",
+	       (unsigned long)(tp->rcvq_bytes >> 10), (unsigned long)(most >> 10), (long)sysctl_tcp_mem_high,
+	       (unsigned long)(rt_tcpstat.TCPMemLimitDrops + rt_tcpstat.TCPRcvQDrop + rt_tcpstat.TCPOFODrop - drops0));
+	CHECKV(rt_tcpstat.TCPMemLimitDrops + rt_tcpstat.TCPRcvQDrop + rt_tcpstat.TCPOFODrop == drops0,
+	       "%lu segments in the offered window dropped",
+	       (unsigned long)(rt_tcpstat.TCPMemLimitDrops + rt_tcpstat.TCPRcvQDrop + rt_tcpstat.TCPOFODrop - drops0));
+	CHECKV(tp->rcv_nxt == pseq, "rcv_nxt %lu behind what was sent in the window by %lu", (unsigned long)tp->rcv_nxt,
+	       (unsigned long)(pseq - tp->rcv_nxt));
+	CHECKV(edge - pseq < 1400u, "the window stayed %lu bytes open", (unsigned long)(edge - pseq));
+
+	/* the reader drains it all: a window update opens the window again */
+	while ((r = rt_api_recv(&ctx, fd, buf, sizeof(buf), 0)) > 0)
+		rcvd += (u32)r;
+	advance(1);
+	fill_window(9107, syn.sport, una, &pseq, &edge, ws, 0);
+	CHECKV(edge - pseq >= 65536u, "after the read the window is %lu", (unsigned long)(edge - pseq));
+	CHECK(rcvd == tp->rcv_nxt - (PEER_ISN + 1));
+out:
+	close_fd(fd);
+	sysctl_tcp_mem_low = lo;
+	sysctl_tcp_mem_pressure = pr;
+	sysctl_tcp_mem_high = hi;
+}
+
 int main(void)
 {
 	setvbuf(stdout, NULL, _IOLBF, 0);
@@ -486,6 +603,7 @@ int main(void)
 	test_synrecv_rst();
 	test_ts_offset();
 	test_close_unread_rst();
+	test_window_within_memory();
 
 	printf("%d checks, %d failures\n", checks, failures);
 	return failures ? 1 : 0;
