@@ -25,7 +25,8 @@
  *     stay silent long after the reader drains the queue);
  *     The limit is shared by the connections that may receive, holds
  *     for small segments (a buffer each), and costs no count of socket
- *     memory per segment while memory is low;
+ *     memory per segment while memory is low; a peer that sends the
+ *     smallest segments does not starve the other connections;
  *   - any SO_RCVBUF/SO_SNDBUF, even to the default size, fixes the
  *     buffer: auto-tuning leaves it alone (Linux SOCK_RCVBUF_LOCK).
  * SPDX-License-Identifier: GPL-2.0-only
@@ -588,6 +589,7 @@ static void window_within_memory(int n, u32 seglen, u16 port0, u32 wide, u32 aft
 		fill_windows(c, n, seglen, 40);
 		read_all(c, n);
 		advance(1);
+		fill_windows(c, n, seglen, 0);         /* the windows after the reads */
 		for (i = 0, open = 0; i < n; i++)
 			open += c[i].edge - c[i].pseq;
 		if (open >= 160000u)
@@ -642,6 +644,40 @@ static void test_window_within_memory(void)
 	/* small segments (one TLS record each, a small MSS) may take a
 	 * buffer each: more memory a byte, so a smaller window */
 	window_within_memory(1, 300, 9114, 8000, 8000);
+}
+
+/* a peer that sends the smallest segments makes its window look costly;
+ * that must not starve the other connections while memory is free */
+static void test_window_small_segment_peer(void)
+{
+	struct rconn c[2];
+	s32 lo = sysctl_tcp_mem_low, pr = sysctl_tcp_mem_pressure, hi = sysctl_tcp_mem_high;
+	u32 most = 0;
+	int k;
+
+	sysctl_tcp_mem_low = 64;
+	sysctl_tcp_mem_pressure = 96;
+	sysctl_tcp_mem_high = 128;
+	advance(1000);
+	if (open_scaled(&c[0], 9121, 262144) == 0 && open_scaled(&c[1], 9122, 262144) == 0) {
+		for (k = 0; k < 300; k++) {
+			fill_windows(&c[1], 1, 88, 40);         /* the small-segment peer */
+			fill_windows(&c[0], 1, 1400, 40);
+			read_all(c, 2);
+			advance(1);
+			fill_windows(c, 2, 1400, 0);            /* the windows after the reads */
+			if (k >= 200 && c[0].edge - c[0].pseq > most)
+				most = c[0].edge - c[0].pseq;
+		}
+		printf("a small-segment peer alongside: the other window up to %lu, socket memory %lu KB\n",
+		       (unsigned long)most, (unsigned long)(tcp_mem_used() >> 10));
+		CHECKV(most >= 32768u, "the small-segment peer starved the other window to %lu", (unsigned long)most);
+		close_fd(c[0].fd);
+		close_fd(c[1].fd);
+	}
+	sysctl_tcp_mem_low = lo;
+	sysctl_tcp_mem_pressure = pr;
+	sysctl_tcp_mem_high = hi;
 }
 
 /* the memory limit costs nothing while memory is low: a connection with
@@ -770,6 +806,7 @@ int main(void)
 	test_close_unread_rst();
 	test_window_within_memory();
 	test_window_limit_cheap();
+	test_window_small_segment_peer();
 	test_rcvbuf_default_locks();
 	test_rcvbuf_lock_holds();
 

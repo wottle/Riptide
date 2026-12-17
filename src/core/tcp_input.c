@@ -334,10 +334,6 @@ u32 tcp_space(const struct tcp_sock *tp)
 	return used < tp->rcvbuf ? tp->rcvbuf - used : 0;
 }
 
-static u32 tcp_rmem_limit(const struct tcp_sock *tp)
-{
-	return tp->rcvbuf * 2u + 16384u;
-}
 
 void tcp_initialize_rcv_mss(struct tcp_sock *tp)
 {

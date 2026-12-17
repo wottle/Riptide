@@ -544,6 +544,12 @@ u32  tcp_rmem_max_now(void);          /* net.inet.tcp.rmem_max, less under press
 u32  tcp_mem_rcv_room(const struct tcp_sock *tp, u32 want);
 extern u32 tcp_mem_walks;            /* socket memory counted (tests) */
 void tcp_mem_init(void);
+/* the most a connection's receive and out-of-order queues may hold
+ * (truesize; tcp_input.c collapses and prunes beyond it) */
+static inline u32 tcp_rmem_limit(const struct tcp_sock *tp)
+{
+	return tp->rcvbuf * 2u + 16384u;
+}
 static inline int tcp_mem_rcv_blocked(const struct tcp_sock *tp, u32 size)
 {
 	return tp->rmem_alloc + size > TCP_MEM_RCV_MIN && tcp_mem_over_high();
