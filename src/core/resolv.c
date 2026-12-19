@@ -252,6 +252,31 @@ int rt_dns_add_server(u32 addr)
 	return rt_dns_add_server6(&a, 0, RT_IN6_INFINITE, RT_DNS_SRC_STATIC);
 }
 
+/* A name server to ask first, whatever else is configured or learned (the Lisa's lisa.dns=, 19 December 2026): added if
+ * it is not there, then put at the front of the list. Lock held, like the other configuration calls. */
+int rt_dns_prefer_server(u32 addr)
+{
+	rt_in6_addr a;
+	int i, j, r;
+	struct dns_server first;
+
+	r = rt_dns_add_server(addr);
+	if (r < 0)
+		return r;
+	rt_in6_set_v4mapped(&a, addr);
+	for (i = 0; i < dns_nservers; i++)
+		if (rt_in6_eq(&dns_servers[i].addr, &a))
+			break;
+	if (i == 0 || i >= dns_nservers)
+		return 0;
+	first = dns_servers[i];
+	for (j = i; j > 0; j--)
+		dns_servers[j] = dns_servers[j - 1];
+	dns_servers[0] = first;
+	dns_servers_gen++;
+	return 0;
+}
+
 void rt_dns_remove_server6(const rt_in6_addr *a)
 {
 	int i, j;

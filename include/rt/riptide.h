@@ -108,6 +108,7 @@ char *rt_format_ipv4(u32 addr, char *buf);
 #define RT_NO_RECOVERY    3
 #define RT_NO_DATA        4
 int  rt_dns_add_server(u32 addr);
+int  rt_dns_prefer_server(u32 addr);   /* added if need be, and asked first (lock held) */
 void rt_dns_remove_server(u32 addr);
 void rt_dns_clear_servers(void);
 int  rt_dns_get_servers(u32 *out, int max);

@@ -33,6 +33,8 @@ extern const uint32_t fuji_build_time;
 #define FH_REDIRECTS  5
 #define FH_LOOK_MS    10000
 #define FH_CONN_MS    10000                     /* for each address */
+#define FH_CONN6_MS   1500                      /* an IPv6 address's, 19 December 2026: IPv6 was dead for the first seconds on the owner's WiFi (error 65, then 10 s
+                                                   of nothing, twice: 20 s before the IPv4 address was tried); a working one answers in 10 to 20 ms */
 #define FH_IDLE_MS    30000                     /* nothing sent or received for so long: the request fails */
 #define FH_HOLD_MS    180000                    /* the body held back for room so long (nobody reads): it fails */
 #define FH_HEAD_MAX   4096
@@ -72,6 +74,7 @@ struct fuji_http_x {
 	rt_in6_addr addr[FH_ADDRS];                 /* the IPv4 ones mapped */
 	int fd;
 	u32 mark;                                   /* rt_now_ms() at the phase's start or the last progress */
+	u32 t0;                                     /* rt_now_ms() when this request first looked its name up (the timing lines in the log) */
 	struct fh_tls *tls;
 	/* the answer */
 	u8 in_body, mode, ch_state, ch_digits;
@@ -364,6 +367,15 @@ static void close_conn(struct fuji_http_x *x)
 }
 
 /* a connection to the next address that may be reached; none left: the request fails */
+/* how long the connection being tried may take: an IPv6 address gets FH_CONN6_MS, an IPv4 one (and a resume's) the longer limits */
+static u32 conn_limit(const struct fuji_http_x *x)
+{
+	u32 lim = x->resuming ? FH_RECONN_MS : FH_CONN_MS;
+	if (x->at > 0 && x->at <= x->naddr && !rt_in6_is_v4mapped(&x->addr[x->at - 1]) && FH_CONN6_MS < lim)
+		lim = FH_CONN6_MS;
+	return lim;
+}
+
 static void connect_next(struct fuji_http *h)
 {
 	struct fuji_http_x *x = h->x;
@@ -415,6 +427,11 @@ static void resolve(struct fuji_http *h)
 	u32 a4;
 	int err = 0;
 	x->naddr = x->at = 0;
+	if (x->t0 == 0) {
+		x->t0 = rt_now_ms();
+		if (x->t0 == 0)
+			x->t0 = 1;
+	}
 	if (rt_parse_ipv4(x->host, &a4) == 0) {
 		add_v4(x, a4);
 		connect_next(h);
@@ -444,7 +461,7 @@ static void resolved(struct fuji_http *h)
 	struct fuji_http_x *x = h->x;
 	u32 a4[FH_ADDRS];
 	rt_in6_addr a6[FH_ADDRS];
-	int n4 = FH_ADDRS, n6 = FH_ADDRS, i, v6first, r = rt_dns_lookup_poll(x->look);
+	int n4 = FH_ADDRS, n6 = FH_ADDRS, v6first, r = rt_dns_lookup_poll(x->look);
 	if (r == 0)
 		return;
 	if (r > 0)
@@ -456,14 +473,24 @@ static void resolved(struct fuji_http *h)
 	rt_lock();
 	v6first = rt_he_v6_usable();
 	rt_unlock();
-	if (v6first)
-		for (i = 0; i < n6; i++)
-			add_v6(x, &a6[i]);
-	for (i = 0; i < n4; i++)
-		add_v4(x, a4[i]);
-	if (!v6first)
-		for (i = 0; i < n6; i++)
-			add_v6(x, &a6[i]);
+	/* IPv6 first when it reaches beyond the link, but interleaved with IPv4 (v6, v4, v6, v4): one dead address of a family
+	   must not keep the other family's waiting behind it */
+	{
+		int i6 = 0, i4 = 0;
+		while (i6 < n6 || i4 < n4) {
+			if (v6first) {
+				if (i6 < n6)
+					add_v6(x, &a6[i6++]);
+				if (i4 < n4)
+					add_v4(x, a4[i4++]);
+			} else {
+				if (i4 < n4)
+					add_v4(x, a4[i4++]);
+				if (i6 < n6)
+					add_v6(x, &a6[i6++]);
+			}
+		}
+	}
 	connect_next(h);
 }
 
@@ -1164,7 +1191,9 @@ void fuji_http_poll_max(struct fuji_http *h, size_t max)
 			}
 			e = 1;
 		}
-		if (e || rt_now_ms() - x->mark >= (x->resuming ? FH_RECONN_MS : FH_CONN_MS)) {
+		if (e || rt_now_ms() - x->mark >= conn_limit(x)) {
+			rt_log(RT_LOG_WARN, "fuji_http: %s: that connection %s after %lu ms (error %d), at %lu ms", x->host,
+			       e ? "failed" : "timed out", (unsigned long)(rt_now_ms() - x->mark), e, (unsigned long)(rt_now_ms() - x->t0));
 			close_conn(x);
 			connect_next(h);
 		}

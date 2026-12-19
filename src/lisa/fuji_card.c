@@ -42,6 +42,8 @@ static fujibus_t fb;
 static struct fuji_http http;
 static int active;
 static uint32_t host_time;
+static void host_dns_apply(const struct lisacard_serial *s);
+static uint32_t dns_given;                      /* the name server the host asked us to put first (lisa.dns=), as given */
 
 static uint8_t stash[STASH_MAX];       /* the Lisa's bytes not yet given to the responder */
 static unsigned stash_head, stash_len;
@@ -103,9 +105,23 @@ static int next_turn(void)
 		return 0;
 	}
 	take_in(s);
+	host_dns_apply(s);
 	if (rt_ntohl(s->host_time))
 		host_time = rt_ntohl(s->host_time);
 	return 1;
+}
+
+/* lisa.dns= on the host: its name server goes first, before the lease's (the owner's AdGuard did not answer the card
+   on the WiFi for the later lookups, 19 December 2026). The word comes as the host wrote it: network order. */
+static void host_dns_apply(const struct lisacard_serial *s)
+{
+	uint32_t d = s->host_dns;
+	if (d == 0 || d == dns_given)
+		return;
+	rt_lock();
+	if (rt_dns_prefer_server(d) == 0)
+		dns_given = d;
+	rt_unlock();
 }
 
 /* one op to the host; its result (an LISACARD_MEDIA_* code, or STATUS's 1/0), or -1 if it never came */
@@ -286,6 +302,7 @@ void fuji_card_turn(struct lisacard_serial *s)
 		fuji_http_set_time(host_time);
 	}
 	take_in(s);
+	host_dns_apply(s);
 	s->to_lisa_len = 0;
 	fujibus_poll(&fb, (uint32_t)(port_micros() / 1000u));  /* this turn's time, before a STATUS may be held */
 	while (stash_len && !dead) {               /* a media op may take turns and add to the stash */

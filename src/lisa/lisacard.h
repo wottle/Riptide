@@ -181,12 +181,13 @@ struct lisacard_serial {
     uint16_t to_card_taken;    /* card: how many of the to_card_len bytes it took this turn (the host sends the rest again) */
     uint32_t media_total;      /* card: see media_op */
     uint32_t host_time;        /* host: Unix seconds (UTC) now, or 0 */
+    uint32_t host_dns;         /* host: a name server the card puts first (IPv4, network order), or 0: lisa.dns= (19 December 2026) */
     uint8_t  to_card[LISACARD_SB_DATA];
     uint8_t  to_lisa[LISACARD_SB_DATA];
     uint8_t  media[LISACARD_MEDIA_DATA];
 };
-#define LISACARD_SERIAL_BYTES 3104u
-_Static_assert(sizeof(struct lisacard_serial) == LISACARD_SERIAL_BYTES, "struct lisacard_serial is 3104 bytes");
+#define LISACARD_SERIAL_BYTES 3108u
+_Static_assert(sizeof(struct lisacard_serial) == LISACARD_SERIAL_BYTES, "struct lisacard_serial is 3108 bytes");
 
 struct lisacard_ltcp {
     uint32_t magic;             /* tool: LISACARD_LTCP_MAGIC */
